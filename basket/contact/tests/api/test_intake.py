@@ -45,7 +45,7 @@ class TestIntakeAPI(_TestAPIBase):
         return self._post({"form_id": "enterprise-contact", "data": {"email": "a@b.com"}})
 
     def test_valid_submission_queues_and_enqueues_task(self, mocker):
-        mock_delay = mocker.patch("basket.contact.intake_api.deliver_to_gsheet.delay")
+        mock_delay = mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
         resp = self.valid_request()
         assert resp.status_code == 200
         assert resp.json() == {"status": "queued"}
@@ -93,14 +93,14 @@ class TestIntakeAPI(_TestAPIBase):
         assert resp.status_code == 404
 
     def test_inactive_destinations_are_not_enqueued(self, mocker):
-        mock_delay = mocker.patch("basket.contact.intake_api.deliver_to_gsheet.delay")
+        mock_delay = mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
         FormDestination.objects.filter(route=self.route).update(active=False)
         resp = self.valid_request()
         assert resp.status_code == 200
         mock_delay.assert_not_called()
 
     def test_creates_a_queued_delivery_per_active_destination(self, mocker):
-        mocker.patch("basket.contact.intake_api.deliver_to_gsheet.delay")
+        mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
         config = {"sheet_id": "sheet-id", "tab": "Responses"}
         FormDestination.objects.create(route=self.route, dest_type="gsheet", label="Second", config=config, field_map={"email": "Email"}, active=True)
         FormDestination.objects.create(route=self.route, dest_type="gsheet", label="Off", config=config, field_map={"email": "Email"}, active=False)
@@ -110,8 +110,38 @@ class TestIntakeAPI(_TestAPIBase):
         submission = FormSubmission.objects.get(route=self.route)
         assert set(submission.deliveries.values_list("destination__label", "status")) == {("Sheet", "queued"), ("Second", "queued")}
 
+    def test_each_destination_is_enqueued_on_its_own_task(self, mocker):
+        gsheet_delay = mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
+        salesforce_delay = mocker.patch("basket.contact.intake_tasks.deliver_to_salesforce.delay")
+        salesforce = FormDestination.objects.create(
+            route=self.route,
+            dest_type="salesforce",
+            label="Salesforce",
+            config={},
+            field_map={"email": "Email", "last_name": "LastName", "company": "Company"},
+            active=True,
+        )
+        sheet = FormDestination.objects.get(route=self.route, dest_type="gsheet")
+
+        resp = self.valid_request()
+
+        assert resp.status_code == 200
+        submission = FormSubmission.objects.get(route=self.route)
+        gsheet_delay.assert_called_once_with(submission.id, sheet.id)
+        salesforce_delay.assert_called_once_with(submission.id, salesforce.id)
+        assert set(submission.deliveries.values_list("destination__dest_type", flat=True)) == {"gsheet", "salesforce"}
+
+    def test_destinations_with_an_unknown_type_are_ignored(self, mocker):
+        mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
+        FormDestination.objects.create(route=self.route, dest_type="webhook", label="Old", config={}, field_map={}, active=True)
+
+        self.valid_request()
+
+        submission = FormSubmission.objects.get(route=self.route)
+        assert set(submission.deliveries.values_list("destination__dest_type", flat=True)) == {"gsheet"}
+
     def test_submission_is_recorded_with_raw_payload(self, mocker):
-        mocker.patch("basket.contact.intake_api.deliver_to_gsheet.delay")
+        mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
         self.valid_request()
         submission = FormSubmission.objects.get(route=self.route)
         assert submission.status == "queued"
@@ -121,7 +151,7 @@ class TestIntakeAPI(_TestAPIBase):
         # Real-world URLs with tracking params routinely exceed 200 chars -- the
         # schema (2000) and FormSubmission.source_url (also 2000) need to agree, or
         # this fails at the database layer instead of returning a clean validation error.
-        mocker.patch("basket.contact.intake_api.deliver_to_gsheet.delay")
+        mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
         long_url = "https://example.com/?" + "utm_param=value&" * 20
         assert 200 < len(long_url) <= 2000
         resp = self._post({"form_id": "enterprise-contact", "data": {}, "source_url": long_url})

@@ -243,6 +243,12 @@ INTAKE_RATE_LIMIT = config("INTAKE_RATE_LIMIT", default="60/m")
 ENTERPRISE_CONTACT_SINK = config("ENTERPRISE_CONTACT_SINK", default="google_sheets")
 GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID = config("GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID", default="")
 GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON = config("GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON", default="")
+# Salesforce My Domain URL ending in .my.salesforce.com (not -setup or lightning hosts).
+SALESFORCE_DOMAIN_URL = config("SALESFORCE_DOMAIN_URL", default="")
+SALESFORCE_CLIENT_ID = config("SALESFORCE_CLIENT_ID", default="")
+SALESFORCE_CLIENT_SECRET = config("SALESFORCE_CLIENT_SECRET", default="")
+SALESFORCE_API_VERSION = config("SALESFORCE_API_VERSION", default="68.0")
+SALESFORCE_TOKEN_CACHE_SECONDS = config("SALESFORCE_TOKEN_CACHE_SECONDS", parser=int, default="1800")
 
 # RQ configuration.
 RQ_RESULT_TTL = config("RQ_RESULT_TTL", parser=int, default="0")  # Ignore results.
@@ -279,19 +285,29 @@ K8S_POD_NAME = config("K8S_POD_NAME", default="")
 # https://github.com/laiyongtao/sentry-processor
 SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
     "amo_id",
+    "company",
     "country",
     "countryCode",
     "custom_id",
+    "description",
     "email",
     "first_name",
+    "firstname",
     "fxa_id",
     "ip_address",
+    "job_title",
     "last_name",
+    "lastname",
+    "lead_fields",
+    "message",
     "mobile_number",
     "payee_id",
+    "payload",
+    "phone",
     "primary_email",
     "remote_addr",
     "remoteaddresschain",
+    "task_fields",
     "token",
     "uid",
     "user",

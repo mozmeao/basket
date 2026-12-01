@@ -1,7 +1,7 @@
 from django.core.exceptions import ValidationError
 from django.db import models
 
-DEST_TYPES = [("gsheet", "Google Sheet")]
+DEST_TYPES = [("gsheet", "Google Sheet"), ("salesforce", "Salesforce (Lead and Task)")]
 
 STATUS = [("queued", "queued"), ("delivered", "delivered"), ("failed", "failed")]
 
@@ -21,11 +21,18 @@ class FormDestination(models.Model):
     route = models.ForeignKey(FormRoute, on_delete=models.CASCADE, related_name="destinations")
     dest_type = models.CharField(max_length=20, choices=DEST_TYPES)
     label = models.CharField(max_length=255)
-    config = models.JSONField(help_text='gsheet: {"sheet_id": "...", "tab": "Responses"}')
+    config = models.JSONField(
+        help_text='gsheet: {"sheet_id": "...", "tab": "Responses"} -- '
+        'salesforce: {"static_fields": {"Company": "[not provided]"}, "task_subject": "...", '
+        '"timestamp_fields": {"opt_in": "Terms_Accepted_Date__c"}} (all optional; '
+        "timestamp_fields sets the date field to when the submission was received, if the checkbox was ticked)"
+    )
     field_map = models.JSONField(
         help_text='gsheet: {"email": "Business Email", "first_name": "First Name"} -- CMS field to the '
         "sheet's own header text (row 1), matched at delivery time -- not a fixed column letter, so "
-        "reordering columns or adding new ones later doesn't misalign already-delivered rows."
+        "reordering columns or adding new ones later doesn't misalign already-delivered rows. "
+        'salesforce: {"email": "Email", "last_name": "LastName"} -- CMS field to the Salesforce Lead API field name; '
+        "LastName and Company must be mapped or set in static_fields (a static value is the fallback when the mapped field is blank)."
     )
     active = models.BooleanField(default=True)
     next_row = models.PositiveIntegerField(
@@ -48,17 +55,55 @@ class FormDestination(models.Model):
                 raise ValidationError({"config": f"gsheet config needs non-empty values for: {', '.join(missing)}"})
 
         if self.dest_type == "gsheet" and self.field_map:
-            if not isinstance(self.field_map, dict):
-                raise ValidationError({"field_map": "gsheet field_map must be a JSON object mapping CMS field to header text."})
+            self._clean_field_map()
 
-            bad = {field: header for field, header in self.field_map.items() if not isinstance(header, str) or not header.strip()}
-            if bad:
-                raise ValidationError({"field_map": f"gsheet field_map values must be non-empty header text: {bad}"})
+        # Unconditional, so an empty list can't slip past and crash every delivery.
+        if self.dest_type == "salesforce":
+            self._clean_salesforce_config()
+            self._clean_field_map()
+            self._clean_salesforce_required_fields()
 
-            headers = list(self.field_map.values())
-            duplicates = {header for header in headers if headers.count(header) > 1}
-            if duplicates:
-                raise ValidationError({"field_map": f"gsheet field_map headers must be unique -- mapped more than once: {duplicates}"})
+    def _clean_field_map(self):
+        target = "header text" if self.dest_type == "gsheet" else "Salesforce field names"
+        if not isinstance(self.field_map, dict):
+            raise ValidationError({"field_map": f"{self.dest_type} field_map must be a JSON object mapping CMS field to {target}."})
+
+        bad = {field: value for field, value in self.field_map.items() if not isinstance(value, str) or not value.strip()}
+        if bad:
+            raise ValidationError({"field_map": f"{self.dest_type} field_map values must be non-empty {target}: {bad}"})
+
+        # Salesforce field names are case-insensitive.
+        values = [value.lower() if self.dest_type == "salesforce" else value for value in self.field_map.values()]
+        duplicates = {value for value in values if values.count(value) > 1}
+        if duplicates:
+            raise ValidationError({"field_map": f"{self.dest_type} field_map values must be unique -- mapped more than once: {duplicates}"})
+
+    def _clean_salesforce_config(self):
+        if not isinstance(self.config, dict):
+            raise ValidationError({"config": "salesforce config must be a JSON object."})
+
+        static_fields = self.config.get("static_fields", {})
+        if not isinstance(static_fields, dict) or any(not isinstance(value, str) for value in static_fields.values()):
+            raise ValidationError({"config": "salesforce static_fields must be a JSON object of Salesforce field name to text."})
+
+        task_subject = self.config.get("task_subject")
+        if task_subject is not None and (not isinstance(task_subject, str) or not task_subject.strip()):
+            raise ValidationError({"config": "salesforce task_subject must be non-empty text when set."})
+
+        timestamp_fields = self.config.get("timestamp_fields", {})
+        if not isinstance(timestamp_fields, dict) or any(not isinstance(value, str) or not value.strip() for value in timestamp_fields.values()):
+            raise ValidationError(
+                {"config": "salesforce timestamp_fields must be a JSON object of CMS checkbox field to Salesforce date field name."}
+            )
+
+    def _clean_salesforce_required_fields(self):
+        # Lead requires these, so catch a missing one here instead of failing every delivery.
+        provided = {name.lower() for name in [*self.field_map.values(), *self.config.get("static_fields", {})]}
+        missing = [name for name in ("LastName", "Company") if name.lower() not in provided]
+        if missing:
+            raise ValidationError(
+                {"field_map": f"salesforce Leads require {', '.join(missing)}: map a CMS field to it or set it in config static_fields."}
+            )
 
 
 class FormSubmission(models.Model):
@@ -78,6 +123,8 @@ class FormDelivery(models.Model):
     destination = models.ForeignKey(FormDestination, on_delete=models.CASCADE, related_name="deliveries")
     status = models.CharField(max_length=20, choices=STATUS, default="queued")
     row_number = models.PositiveIntegerField(null=True, blank=True)
+    external_id = models.CharField(max_length=64, blank=True, help_text="salesforce: id of the Lead created for this submission.")
+    error = models.TextField(blank=True, help_text="Reason for the last failed attempt; cleared once delivered.")
 
     class Meta:
         unique_together = ("submission", "destination")

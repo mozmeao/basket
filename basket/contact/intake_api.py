@@ -10,7 +10,7 @@ from basket.base.throttling import ApiKeyThrottle
 from basket.news.api import api
 
 from .intake_auth import IntakeAuth, IntakeUnauthorized
-from .intake_tasks import deliver_to_gsheet
+from .intake_tasks import DELIVERY_TASKS
 from .models import FormDelivery, FormRoute, FormSubmission
 from .schemas import IntakeSchema
 
@@ -53,9 +53,9 @@ def submit_intake(request, payload: IntakeSchema):
         source_url=payload.source_url,
     )
 
-    destinations = [destination for destination in route.destinations.filter(active=True) if destination.dest_type == "gsheet"]
+    destinations = [destination for destination in route.destinations.filter(active=True) if destination.dest_type in DELIVERY_TASKS]
     FormDelivery.objects.bulk_create(FormDelivery(submission=submission, destination=destination) for destination in destinations)
     for destination in destinations:
-        deliver_to_gsheet.delay(submission.id, destination.id)
+        DELIVERY_TASKS[destination.dest_type].delay(submission.id, destination.id)
 
     return {"status": "queued"}
