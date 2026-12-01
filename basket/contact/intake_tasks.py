@@ -8,12 +8,15 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 
 from basket.base.decorators import rq_task
+from basket.base.rq import sentry_capture
 
+from .backends.salesforce import SalesforceError, create_lead_with_task, describe_lead_fields, to_vendor_lead, to_vendor_task, to_vendor_timestamps
 from .models import FormDelivery, FormDestination, FormSubmission
 
 _SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 _VALUES_URL = "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range}"
 _REQUEST_TIMEOUT_SECONDS = 10
+_ERROR_MAX_LENGTH = 2000
 
 
 def _get_session() -> AuthorizedSession:
@@ -107,12 +110,15 @@ def _write_row(session: AuthorizedSession, sheet_id: str, tab: str, row_number: 
     response.raise_for_status()
 
 
-def _record_outcome(delivery: FormDelivery, status: str) -> None:
+def _record_outcome(delivery: FormDelivery, status: str, error="", **fields) -> None:
     # Locked so concurrent destination tasks can't race on the rollup.
     with transaction.atomic():
         submission = FormSubmission.objects.select_for_update().get(pk=delivery.submission_id)
         delivery.status = status
-        delivery.save(update_fields=["status"])
+        delivery.error = str(error)[:_ERROR_MAX_LENGTH]
+        for name, value in fields.items():
+            setattr(delivery, name, value)
+        delivery.save(update_fields=["status", "error", *fields])
         statuses = set(submission.deliveries.values_list("status", flat=True))
         if "failed" in statuses:
             submission.status = "failed"
@@ -145,8 +151,42 @@ def deliver_to_gsheet(submission_id, destination_id):
             delivery.row_number = None
             row_number = _claim_row(session, delivery, sheet_id, tab)
         _write_row(session, sheet_id, tab, row_number, row)
-    except Exception:
-        _record_outcome(delivery, "failed")
+    except Exception as exc:
+        _record_outcome(delivery, "failed", error=exc)
         raise
 
     _record_outcome(delivery, "delivered")
+
+
+@rq_task
+def deliver_to_salesforce(submission_id, destination_id):
+    submission = FormSubmission.objects.get(pk=submission_id)
+    destination = FormDestination.objects.get(pk=destination_id)
+    delivery, _created = FormDelivery.objects.get_or_create(submission=submission, destination=destination)
+
+    if delivery.status == "delivered":
+        return
+
+    try:
+        data = submission.payload["data"]
+        config = destination.config
+        subject = config.get("task_subject") or f"Form submission: {submission.route.name}"
+        timestamp_fields = config.get("timestamp_fields", {})
+        fields = describe_lead_fields([*destination.field_map.values(), *timestamp_fields.values()])
+        timestamps = to_vendor_timestamps(data, timestamp_fields, submission.received_at, fields)
+        lead_id, _task_id = create_lead_with_task(
+            {**to_vendor_lead(data, destination.field_map, config.get("static_fields"), fields), **timestamps},
+            to_vendor_task(subject, data, destination.field_map, timestamps, fields, submission.source_url, submission.id),
+        )
+    except SalesforceError as exc:
+        sentry_capture(exc, "failed")
+        _record_outcome(delivery, "failed", error=exc)
+        return
+    except Exception as exc:
+        _record_outcome(delivery, "failed", error=exc)
+        raise
+
+    _record_outcome(delivery, "delivered", external_id=lead_id)
+
+
+DELIVERY_TASKS = {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce}

@@ -3,7 +3,8 @@ from django.db.models import ProtectedError
 
 import pytest
 
-from basket.contact.models import DEST_TYPES, STATUS, FormDestination, FormRoute, FormSubmission
+from basket.contact.intake_tasks import DELIVERY_TASKS
+from basket.contact.models import DEST_TYPES, STATUS, FormDelivery, FormDestination, FormRoute, FormSubmission
 
 
 @pytest.fixture
@@ -30,9 +31,10 @@ class TestFormDestination:
         dest = FormDestination.objects.create(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={})
         assert dest.active is True
 
-    def test_only_gsheet_is_offered(self):
-        # The fan-out only handles gsheet, so a new type here would silently enqueue nothing.
-        assert DEST_TYPES == [("gsheet", "Google Sheet")]
+    def test_offered_types_all_have_a_delivery_task(self):
+        # A type without a task would silently enqueue nothing.
+        assert [dest_type for dest_type, _label in DEST_TYPES] == ["gsheet", "salesforce"]
+        assert {dest_type for dest_type, _label in DEST_TYPES} == set(DELIVERY_TASKS)
 
     def test_deleting_route_cascades_to_destinations(self, route):
         dest = FormDestination.objects.create(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={})
@@ -95,6 +97,99 @@ class TestFormDestination:
         dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={"email": "Contact", "phone": "Contact"})
         with pytest.raises(ValidationError):
             dest.clean()
+
+
+SALESFORCE_CONFIG = {}
+SALESFORCE_FIELD_MAP = {"email": "Email", "last_name": "LastName", "company": "Company"}
+
+
+@pytest.mark.django_db
+class TestSalesforceDestination:
+    def make(self, route, config=None, field_map=None):
+        return FormDestination(
+            route=route,
+            dest_type="salesforce",
+            label="Salesforce",
+            config=SALESFORCE_CONFIG if config is None else config,
+            field_map=SALESFORCE_FIELD_MAP if field_map is None else field_map,
+        )
+
+    def test_accepts_a_complete_config(self, route):
+        self.make(route).clean()  # should not raise
+
+    def test_accepts_optional_static_fields_and_task_subject(self, route):
+        config = {"static_fields": {"LeadSource": "Web"}, "task_subject": "Web form"}
+        self.make(route, config=config).clean()  # should not raise
+
+    def test_company_can_come_from_static_fields(self, route):
+        config = {"static_fields": {"Company": "[not provided]"}}
+        self.make(route, config=config, field_map={"email": "Email", "last_name": "LastName"}).clean()  # should not raise
+
+    def test_required_lead_fields_are_matched_case_insensitively(self, route):
+        self.make(route, field_map={"last_name": "lastname", "company": "COMPANY"}).clean()  # should not raise
+
+    @pytest.mark.parametrize("config", [["email"], "email", 1])
+    def test_rejects_non_dict_config(self, route, config):
+        with pytest.raises(ValidationError, match="JSON object"):
+            self.make(route, config=config).clean()
+
+    def test_rejects_a_missing_required_lead_field_even_with_an_empty_config(self, route):
+        with pytest.raises(ValidationError, match="Company"):
+            self.make(route, config={}, field_map={"last_name": "LastName"}).clean()
+
+    @pytest.mark.parametrize("static_fields", [["Company"], "Company", {"Company": 1}])
+    def test_rejects_bad_static_fields(self, route, static_fields):
+        with pytest.raises(ValidationError, match="static_fields"):
+            self.make(route, config={"static_fields": static_fields}).clean()
+
+    @pytest.mark.parametrize("task_subject", ["", "  ", 1])
+    def test_rejects_bad_task_subject(self, route, task_subject):
+        with pytest.raises(ValidationError, match="task_subject"):
+            self.make(route, config={"task_subject": task_subject}).clean()
+
+    def test_accepts_timestamp_fields(self, route):
+        self.make(route, config={"timestamp_fields": {"opt_in": "Website_Terms_Accepted_Date__c"}}).clean()  # should not raise
+
+    @pytest.mark.parametrize("timestamp_fields", [["opt_in"], "opt_in", {"opt_in": ""}, {"opt_in": 1}])
+    def test_rejects_bad_timestamp_fields(self, route, timestamp_fields):
+        with pytest.raises(ValidationError, match="timestamp_fields"):
+            self.make(route, config={"timestamp_fields": timestamp_fields}).clean()
+
+    @pytest.mark.parametrize(("missing", "field_map"), [("LastName", {"company": "Company"}), ("Company", {"last_name": "LastName"})])
+    def test_rejects_a_field_map_missing_a_required_lead_field(self, route, missing, field_map):
+        with pytest.raises(ValidationError, match=missing):
+            self.make(route, field_map=field_map).clean()
+
+    def test_rejects_duplicate_salesforce_fields(self, route):
+        with pytest.raises(ValidationError, match="unique"):
+            self.make(route, field_map={**SALESFORCE_FIELD_MAP, "other_email": "Email"}).clean()
+
+    @pytest.mark.parametrize("field_map", [["email"], []])
+    def test_rejects_non_dict_field_map(self, route, field_map):
+        with pytest.raises(ValidationError, match="Salesforce field names"):
+            self.make(route, config={"static_fields": {"LastName": "x", "Company": "x"}}, field_map=field_map).clean()
+
+    def test_rejects_an_empty_list_config(self, route):
+        with pytest.raises(ValidationError, match="JSON object"):
+            self.make(route, config=[]).clean()
+
+    def test_duplicate_salesforce_fields_are_matched_case_insensitively(self, route):
+        with pytest.raises(ValidationError, match="unique"):
+            self.make(route, field_map={**SALESFORCE_FIELD_MAP, "other_email": "email"}).clean()
+
+    def test_empty_config_and_field_map_give_a_validation_error_not_a_crash(self, route):
+        # full_clean() calls clean() even after required-field errors.
+        with pytest.raises(ValidationError, match="LastName, Company"):
+            self.make(route, config={}, field_map={}).clean()
+
+
+@pytest.mark.django_db
+class TestFormDelivery:
+    def test_new_delivery_has_no_salesforce_ids_or_error(self, route):
+        submission = FormSubmission.objects.create(route=route, payload={})
+        destination = FormDestination.objects.create(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={})
+        delivery = FormDelivery.objects.create(submission=submission, destination=destination)
+        assert (delivery.external_id, delivery.error) == ("", "")
 
 
 @pytest.mark.django_db
