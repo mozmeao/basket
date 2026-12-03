@@ -4,6 +4,8 @@ import uuid
 
 from django.test.utils import override_settings
 
+import pytest
+
 from basket.base.utils import email_is_testing, is_valid_uuid
 from basket.news.utils import generate_token
 from basket.settings import (
@@ -219,8 +221,22 @@ def test_pre_sentry_sanitisation__message_and_description_are_masked_by_exact_ke
     assert output["extra"]["rq-job"]["description"] == "basket.news.tasks.fxa_login(...)"
 
 
-def test_pre_sentry_sanitisation__nested_intake_form_fields_are_masked():
-    # Regression: intake requests nest the form fields under "data", which a top-level check missed.
+@pytest.mark.parametrize(
+    "body", [{"form_id": "enterprise-contact", "data": {"notes": "private details"}, "source_url": "https://x.test/?e=a"}, "raw"]
+)
+def test_pre_sentry_sanitisation__intake_bodies_are_masked_whole_apart_from_form_id(body):
+    # Intake data takes any key a CMS form sends, so a field list can't cover it.
+    event = _event("basket.news.tasks", body)
+    event["request"]["url"] = "https://basket.mozilla.org/api/v1/intake/"
+
+    output = before_send(event, None)
+
+    expected = {"form_id": "enterprise-contact", "data": "********"} if isinstance(body, dict) else "********"
+    assert output["request"]["data"] == expected
+
+
+def test_pre_sentry_sanitisation__nested_request_fields_are_masked_elsewhere():
+    # Regression: a top-level check missed form fields nested under "data".
     body = {"form_id": "enterprise-contact", "data": {"message": "private text", "message_id": "m1"}, "items": [{"description": "x"}]}
 
     output = before_send(_event("basket.news.tasks", body), None)
