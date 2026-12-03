@@ -171,6 +171,28 @@ class TestCreateLeadWithTask:
         assert error.value.__cause__ is None
         assert error.value.__context__ is None
 
+    @pytest.mark.parametrize(
+        "response",
+        [
+            {"text": "<html>not json</html>"},
+            {"json": {}},
+            {"json": {"compositeResponse": [{"referenceId": "lead", "httpStatusCode": 201, "body": {"id": "00Q1"}}]}},
+            {"json": {"compositeResponse": [{"referenceId": "lead", "httpStatusCode": 201, "body": {}}]}},
+            {"json": {"compositeResponse": "unexpected"}},
+        ],
+    )
+    def test_an_unreadable_success_on_the_create_is_unconfirmed_not_retried(self, api, response):
+        # Salesforce answered 200, so the records may exist.
+        api.register_uri("POST", COMPOSITE_URL, status_code=200, **response)
+        with pytest.raises(sf.SalesforceUnconfirmedError, match="unreadable response") as error:
+            create()
+        assert error.value.__context__ is None
+
+    def test_an_unreadable_success_reading_is_retryable(self, api):
+        api.register_uri("GET", DESCRIBE_URL, status_code=200, text="not json")
+        with pytest.raises(sf.SalesforceRetryableError, match="unreadable response"):
+            describe_lead_fields()
+
     def test_a_connect_timeout_on_the_create_is_retryable(self, api):
         # The request never reached Salesforce.
         api.register_uri("POST", COMPOSITE_URL, exc=requests.ConnectTimeout)

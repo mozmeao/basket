@@ -219,6 +219,19 @@ def test_pre_sentry_sanitisation__message_and_description_are_masked_by_exact_ke
     assert output["extra"]["rq-job"]["description"] == "basket.news.tasks.fxa_login(...)"
 
 
+def test_pre_sentry_sanitisation__nested_intake_form_fields_are_masked():
+    # Regression: intake requests nest the form fields under "data", which a top-level check missed.
+    body = {"form_id": "enterprise-contact", "data": {"message": "private text", "message_id": "m1"}, "items": [{"description": "x"}]}
+
+    output = before_send(_event("basket.news.tasks", body), None)
+
+    assert output["request"]["data"] == {
+        "form_id": "enterprise-contact",
+        "data": {"message": "********", "message_id": "m1"},
+        "items": [{"description": "********"}],
+    }
+
+
 def test_pre_sentry_sanitisation__contact_frames_drop_every_local():
     # requests frames hold the Salesforce secret and token under keys masking can't recognise.
     frames = before_send(_event("basket.contact.intake_tasks"), None)["exception"]["values"][0]["stacktrace"]["frames"]
