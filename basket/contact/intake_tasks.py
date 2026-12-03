@@ -4,6 +4,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Max
 
+import requests
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 
@@ -162,31 +163,45 @@ def deliver_to_gsheet(submission_id, destination_id):
 def deliver_to_salesforce(submission_id, destination_id):
     submission = FormSubmission.objects.get(pk=submission_id)
     destination = FormDestination.objects.get(pk=destination_id)
-    delivery, _created = FormDelivery.objects.get_or_create(submission=submission, destination=destination)
+    FormDelivery.objects.get_or_create(submission=submission, destination=destination)
 
-    if delivery.status == "delivered":
-        return
+    retry = None
+    # Locked through the call so an RQ retry and an admin resend can't both create a Lead.
+    with transaction.atomic():
+        delivery = FormDelivery.objects.select_for_update().get(submission=submission, destination=destination)
+        if delivery.status == "delivered":
+            return
 
-    try:
-        data = submission.payload["data"]
-        config = destination.config
-        subject = config.get("task_subject") or f"Form submission: {submission.route.name}"
-        timestamp_fields = config.get("timestamp_fields", {})
-        fields = describe_lead_fields([*destination.field_map.values(), *timestamp_fields.values()])
-        timestamps = to_vendor_timestamps(data, timestamp_fields, submission.received_at, fields)
-        lead_id, _task_id = create_lead_with_task(
-            {**to_vendor_lead(data, destination.field_map, config.get("static_fields"), fields), **timestamps},
-            to_vendor_task(subject, data, destination.field_map, timestamps, fields, submission.source_url, submission.id),
-        )
-    except SalesforceError as exc:
-        sentry_capture(exc, "failed")
-        _record_outcome(delivery, "failed", error=exc)
-        return
-    except Exception as exc:
-        _record_outcome(delivery, "failed", error=exc)
-        raise
+        try:
+            data = submission.payload["data"]
+            config = destination.config
+            subject = config.get("task_subject") or f"Form submission: {submission.route.name}"
+            timestamp_fields = config.get("timestamp_fields", {})
+            fields = describe_lead_fields([*destination.field_map.values(), *timestamp_fields.values()])
+            timestamps = to_vendor_timestamps(data, timestamp_fields, submission.received_at, fields)
+            try:
+                lead_id, _task_id = create_lead_with_task(
+                    {**to_vendor_lead(data, destination.field_map, config.get("static_fields"), fields), **timestamps},
+                    to_vendor_task(subject, data, destination.field_map, timestamps, fields, submission.source_url, submission.id),
+                )
+            except requests.ReadTimeout as exc:
+                # Salesforce may have saved the Lead anyway, so a person checks before resending.
+                raise SalesforceError(
+                    f"No answer from Salesforce in time, so the Lead may exist: check Salesforce before resending. ({exc})"
+                ) from exc
+        except SalesforceError as exc:
+            sentry_capture(exc, "failed")
+            _record_outcome(delivery, "failed", error=exc)
+            return
+        except Exception as exc:
+            _record_outcome(delivery, "failed", error=exc)
+            retry = exc
+        else:
+            _record_outcome(delivery, "delivered", external_id=lead_id)
 
-    _record_outcome(delivery, "delivered", external_id=lead_id)
+    # Raised after commit so the failed status isn't rolled back.
+    if retry is not None:
+        raise retry
 
 
 DELIVERY_TASKS = {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce}

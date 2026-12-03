@@ -23,12 +23,14 @@ class Migration(migrations.Migration):
             model_name="formdestination",
             name="config",
             field=models.JSONField(
+                blank=True,
+                default=dict,
                 help_text=(
                     'gsheet: {"sheet_id": "...", "tab": "Responses"} -- '
                     'salesforce: {"static_fields": {"Company": "[not provided]"}, "task_subject": "...", '
                     '"timestamp_fields": {"opt_in": "Terms_Accepted_Date__c"}} (all optional; '
                     "timestamp_fields sets the date field to when the submission was received, if the checkbox was ticked)"
-                )
+                ),
             ),
         ),
         migrations.AlterField(
