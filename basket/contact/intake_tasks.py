@@ -4,14 +4,22 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import Max
 
-import requests
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 
 from basket.base.decorators import rq_task
 from basket.base.rq import sentry_capture
 
-from .backends.salesforce import SalesforceError, create_lead_with_task, describe_lead_fields, to_vendor_lead, to_vendor_task, to_vendor_timestamps
+from .backends.salesforce import (
+    SalesforceError,
+    create_lead_with_task,
+    describe_lead_fields,
+    merge_fields,
+    missing_lead_fields,
+    to_vendor_lead,
+    to_vendor_task,
+    to_vendor_timestamps,
+)
 from .models import FormDelivery, FormDestination, FormSubmission
 
 _SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
@@ -135,6 +143,9 @@ def deliver_to_gsheet(submission_id, destination_id):
     submission = FormSubmission.objects.get(pk=submission_id)
     destination = FormDestination.objects.get(pk=destination_id)
     delivery, _created = FormDelivery.objects.get_or_create(submission=submission, destination=destination)
+    # A late RQ retry after a resend already delivered it would otherwise write a second row.
+    if delivery.status == "delivered":
+        return
 
     try:
         session = _get_session()
@@ -177,18 +188,17 @@ def deliver_to_salesforce(submission_id, destination_id):
             config = destination.config
             subject = config.get("task_subject") or f"Form submission: {submission.route.name}"
             timestamp_fields = config.get("timestamp_fields", {})
-            fields = describe_lead_fields([*destination.field_map.values(), *timestamp_fields.values()])
+            names = [*destination.field_map.values(), *timestamp_fields.values()]
+            fields = describe_lead_fields(names)
+            # A typo, or a field hidden from the integration user, fails every delivery until the config changes.
+            missing = missing_lead_fields(names, fields)
+            if missing:
+                raise SalesforceError(f"Lead fields not found, or hidden from the Salesforce integration user: {', '.join(missing)}")
             timestamps = to_vendor_timestamps(data, timestamp_fields, submission.received_at, fields)
-            try:
-                lead_id, _task_id = create_lead_with_task(
-                    {**to_vendor_lead(data, destination.field_map, config.get("static_fields"), fields), **timestamps},
-                    to_vendor_task(subject, data, destination.field_map, timestamps, fields, submission.source_url, submission.id),
-                )
-            except requests.ReadTimeout as exc:
-                # Salesforce may have saved the Lead anyway, so a person checks before resending.
-                raise SalesforceError(
-                    f"No answer from Salesforce in time, so the Lead may exist: check Salesforce before resending. ({exc})"
-                ) from exc
+            lead_id, _task_id = create_lead_with_task(
+                merge_fields(to_vendor_lead(data, destination.field_map, config.get("static_fields"), fields), timestamps),
+                to_vendor_task(subject, data, destination.field_map, timestamps, fields, submission.source_url, submission.id),
+            )
         except SalesforceError as exc:
             sentry_capture(exc, "failed")
             _record_outcome(delivery, "failed", error=exc)

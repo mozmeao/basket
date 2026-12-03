@@ -7,6 +7,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 import requests
+from urllib3.exceptions import ConnectTimeoutError
 
 from basket import metrics
 
@@ -14,6 +15,9 @@ _REQUEST_TIMEOUT_SECONDS = 10
 _TASK_SUBJECT_MAX_LENGTH = 255
 _TASK_DESCRIPTION_MAX_LENGTH = 32000
 _CHECKED_VALUES = {"true", "on", "yes", "1"}
+# Flows wrap row-lock contention in CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY, so these are matched anywhere in the body.
+_RETRYABLE_ERROR_CODES = ("REQUEST_LIMIT_EXCEEDED", "UNABLE_TO_LOCK_ROW")
+_UNCONFIRMED = "Salesforce did not confirm the create, so the Lead may exist: check Salesforce before resending"
 
 
 class SalesforceError(Exception):
@@ -24,11 +28,57 @@ class SalesforceRetryableError(Exception):
     pass  # temporary: rate limit, server error or expired token
 
 
-def _raise_for(status_code, message):
+class SalesforceUnconfirmedError(SalesforceError):
+    pass  # the create may have been saved, so a person checks Salesforce instead of RQ retrying
+
+
+def _describe_error(status_code, text):
+    # Codes and field names only: Salesforce error messages echo the submitted values.
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = []
+    codes, fields = [], []
+    for error in body if isinstance(body, list) else [body]:
+        if isinstance(error, dict):
+            codes += [str(error[key]) for key in ("errorCode", "error") if error.get(key)]  # REST API, or OAuth
+            fields += [str(field) for field in error.get("fields") or []]
+    message = f"Salesforce HTTP {status_code}: {', '.join(codes) or 'no error code'}"
+    return f"{message} (fields: {', '.join(fields)})" if fields else message
+
+
+def _raise_for(status_code, text):
     # Salesforce errors: https://developer.salesforce.com/docs/atlas.en-us.api_rest.meta/api_rest/errorcodes.htm
-    if status_code in (401, 429) or status_code >= 500 or "REQUEST_LIMIT_EXCEEDED" in message:
+    message = _describe_error(status_code, text)
+    if status_code in (401, 429) or status_code >= 500 or any(code in text for code in _RETRYABLE_ERROR_CODES):
         raise SalesforceRetryableError(message)
     raise SalesforceError(message)
+
+
+def _salesforce_origin(url, name):
+    # Rebuilt from the checked hostname, since userinfo tricks make requests connect elsewhere than urlparse reports.
+    try:
+        parsed = urlparse(url)
+        host, port = parsed.hostname or "", parsed.port
+    except ValueError:
+        host, port = "", None
+    if not url.startswith("https://") or "@" in url or "\\" in url or not host.endswith(".salesforce.com"):
+        raise SalesforceError(f"{name} must be https://<domain>.my.salesforce.com")
+    return f"https://{host}:{port}" if port else f"https://{host}"
+
+
+def _send(method, url, creates=False, **kwargs):
+    """Send a request, turning network errors into Salesforce errors."""
+    try:
+        return requests.request(method, url, timeout=_REQUEST_TIMEOUT_SECONDS, **kwargs)
+    except requests.RequestException as exc:
+        reason = getattr(exc.args[0], "reason", None) if exc.args else None
+        reached = not isinstance(exc, requests.ConnectTimeout) and not isinstance(reason, ConnectTimeoutError)
+        failure = f"Salesforce request failed: {type(exc).__name__}"
+    # Raised outside the except block, so the requests frames holding the secret, token and Lead aren't chained.
+    if creates and reached:
+        raise SalesforceUnconfirmedError(f"{_UNCONFIRMED} ({failure})")
+    raise SalesforceRetryableError(failure)
 
 
 def _token_cache_key():
@@ -45,63 +95,75 @@ def _get_token():
         raise SalesforceError("Salesforce is not configured")
 
     # The client secret is sent here, so only to a Salesforce host over TLS.
-    domain = urlparse(settings.SALESFORCE_DOMAIN_URL)
-    if domain.scheme != "https" or not (domain.hostname or "").endswith(".salesforce.com"):
-        raise SalesforceError("SALESFORCE_DOMAIN_URL must be https://<domain>.my.salesforce.com")
-
-    response = requests.post(
-        f"https://{domain.netloc}/services/oauth2/token",
+    domain = _salesforce_origin(settings.SALESFORCE_DOMAIN_URL, "SALESFORCE_DOMAIN_URL")
+    response = _send(
+        "POST",
+        f"{domain}/services/oauth2/token",
         data={
             "grant_type": "client_credentials",
             "client_id": settings.SALESFORCE_CLIENT_ID,
             "client_secret": settings.SALESFORCE_CLIENT_SECRET,
         },
-        timeout=_REQUEST_TIMEOUT_SECONDS,
     )
     if response.status_code != 200:
         _raise_for(response.status_code, response.text)
 
     body = response.json()
-    token = {"access_token": body["access_token"], "instance_url": body["instance_url"]}
+    # The token and Lead data go to instance_url, so it gets the same check.
+    token = {"access_token": body["access_token"], "instance_url": _salesforce_origin(body["instance_url"], "Salesforce's instance_url")}
     cache.set(_token_cache_key(), token, timeout=settings.SALESFORCE_TOKEN_CACHE_SECONDS)
     return token
 
 
-def _request(method, path, json=None):
+def _request(method, path, json=None, creates=False):
     """Call the Salesforce REST API and return the JSON response."""
-    token = _get_token()
-    response = requests.request(
-        method,
-        f"{token['instance_url']}/services/data/v{settings.SALESFORCE_API_VERSION}{path}",
-        headers={"Authorization": f"Bearer {token['access_token']}"},
-        json=json,
-        timeout=_REQUEST_TIMEOUT_SECONDS,
-    )
-    metrics.incr("contact.salesforce.request", tags=[f"method:{method}", f"status_code:{response.status_code}"])
-    if response.status_code == 401:
-        # Expired or revoked, so the retry fetches a fresh token.
+    for _attempt in range(2):
+        token = _get_token()
+        response = _send(
+            method,
+            f"{token['instance_url']}/services/data/v{settings.SALESFORCE_API_VERSION}{path}",
+            creates=creates,
+            headers={"Authorization": f"Bearer {token['access_token']}"},
+            json=json,
+        )
+        metrics.incr("contact.salesforce.request", tags=[f"method:{method}", f"status_code:{response.status_code}"])
+        if response.status_code != 401:
+            break
+        # Expired or revoked (sessions can time out before the cache does), so retry once with a fresh token.
         cache.delete(_token_cache_key())
+
+    # A gateway error can come back after Salesforce saved the records.
+    if creates and response.status_code in (502, 504):
+        raise SalesforceUnconfirmedError(f"{_UNCONFIRMED} (HTTP {response.status_code})")
     if response.status_code != 200:
         _raise_for(response.status_code, response.text)
     return response.json()
 
 
 def describe_lead_fields(names=()):
-    """Describe each Lead field by API name (label, type, active picklist values), cached as long as the token."""
+    """Describe each Lead field by API name (label, type, length, active picklist values), cached as long as the token."""
     key = f"salesforce_lead_fields:{settings.SALESFORCE_DOMAIN_URL}:{settings.SALESFORCE_API_VERSION}"
     fields = cache.get(key)
-    # Fetched again when a needed field is missing, so one just added or shared shows up straight away.
-    if fields is None or not {name.lower() for name in names} <= {name.lower() for name in fields}:
+    missing = fields is not None and not {name.lower() for name in names} <= {name.lower() for name in fields}
+    # A missing field is fetched again so one just added shows up, but once per window so a typo can't refetch every time.
+    if fields is None or (missing and cache.add(f"{key}:refetched", True, timeout=settings.SALESFORCE_TOKEN_CACHE_SECONDS)):
         fields = {
             field["name"]: {
                 "label": field["label"],
                 "type": field["type"],
+                "length": field.get("length") or 0,
                 "values": [value["value"] for value in field.get("picklistValues") or [] if value.get("active")],
             }
             for field in _request("GET", "/sobjects/Lead/describe")["fields"]
         }
         cache.set(key, fields, timeout=settings.SALESFORCE_TOKEN_CACHE_SECONDS)
     return fields
+
+
+def missing_lead_fields(names, fields):
+    """The names that aren't Lead fields the integration user can see."""
+    known = {name.lower() for name in fields}
+    return [name for name in names if name.lower() not in known]
 
 
 def sample_lead_values(field_map, email):
@@ -142,6 +204,7 @@ def create_lead_with_task(lead_fields, task_fields):
                 {"method": "POST", "url": f"{sobjects}/Task", "referenceId": "task", "body": {**task_fields, "WhoId": "@{lead.id}"}},
             ],
         },
+        creates=True,
     )
 
     # Composite answers 200 even when a subrequest fails; the others then report PROCESSING_HALTED.
@@ -171,18 +234,33 @@ def to_vendor_value(value):
     return value
 
 
+def merge_fields(fields, overrides):
+    """Merges Salesforce fields so the overrides win, matching names case-insensitively as Salesforce does."""
+    names = {name.lower() for name in overrides}
+    return {**{name: value for name, value in fields.items() if name.lower() not in names}, **overrides}
+
+
 def to_vendor_lead(data, field_map, static_fields, fields):
-    """Converts form data to Lead fields; mapped values win over static ones, blank values are left out, and checkbox fields get true or false."""
-    types = {name: field["type"] for name, field in _by_name(fields).items()}
-    lead = dict(static_fields or {})
+    """
+    Converts form data to Lead fields.
+
+    Mapped values win over static ones, blank values are left out, checkbox fields get true or false,
+    and text is cut to the field's length, since Salesforce rejects longer values outright.
+    """
+    described = _by_name(fields)
+    mapped = {}
     for form_field, vendor_field in field_map.items():
         value = data.get(form_field)
         if value in (None, ""):
             continue
-        # Salesforce field names are case-insensitive, so drop a static fallback spelled differently.
-        lead = {name: static for name, static in lead.items() if name.lower() != vendor_field.lower()}
-        lead[vendor_field] = _is_checked(value) if types.get(vendor_field.lower()) == "boolean" else to_vendor_value(value)
-    return lead
+        field = described.get(vendor_field.lower(), {})
+        if field.get("type") == "boolean":
+            mapped[vendor_field] = _is_checked(value)
+            continue
+        value = to_vendor_value(value)
+        length = field.get("length")
+        mapped[vendor_field] = value[:length] if isinstance(value, str) and length else value
+    return merge_fields(static_fields or {}, mapped)
 
 
 def to_vendor_timestamps(data, timestamp_fields, received_at, fields):

@@ -5,12 +5,15 @@ from urllib.parse import parse_qs
 from django.core.cache import cache
 
 import pytest
+import requests
 import requests_mock
 
 from basket.contact.backends import salesforce as sf
 from basket.contact.backends.salesforce import (
     create_lead_with_task,
     describe_lead_fields,
+    merge_fields,
+    missing_lead_fields,
     sample_lead_values,
     to_vendor_lead,
     to_vendor_task,
@@ -110,6 +113,83 @@ class TestCreateLeadWithTask:
             create()
         assert len(calls(api, COMPOSITE_URL)) == 1  # RQ owns retries
 
+    def test_error_messages_keep_codes_and_fields_but_not_the_submitted_values(self, api):
+        # Salesforce echoes submitted values in its messages, and these errors go to Sentry.
+        api.register_uri(
+            "POST",
+            COMPOSITE_URL,
+            json={
+                "compositeResponse": [
+                    {
+                        "referenceId": "lead",
+                        "httpStatusCode": 400,
+                        "body": [{"errorCode": "INVALID_EMAIL_ADDRESS", "message": "Email: invalid email address: a@b", "fields": ["Email"]}],
+                    },
+                    {"referenceId": "task", "httpStatusCode": 400, "body": [{"errorCode": "PROCESSING_HALTED", "message": "halted"}]},
+                ]
+            },
+        )
+        with pytest.raises(sf.SalesforceError) as error:
+            create()
+        assert str(error.value) == "Salesforce HTTP 400: INVALID_EMAIL_ADDRESS (fields: Email)"
+
+    def test_a_body_that_is_not_json_is_left_out_of_the_message(self, api):
+        api.register_uri("POST", COMPOSITE_URL, status_code=503, text="<html>a@b.com</html>")
+        with pytest.raises(sf.SalesforceRetryableError) as error:
+            create()
+        assert str(error.value) == "Salesforce HTTP 503: no error code"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            {"errorCode": "UNABLE_TO_LOCK_ROW", "message": "unable to obtain exclusive access to this record"},
+            {"errorCode": "CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY", "message": "Flow failed: UNABLE_TO_LOCK_ROW, unable to obtain exclusive access"},
+        ],
+    )
+    def test_row_lock_contention_is_retryable(self, api, error):
+        api.register_uri(
+            "POST",
+            COMPOSITE_URL,
+            json={"compositeResponse": [{"referenceId": "lead", "httpStatusCode": 400, "body": [error]}]},
+        )
+        with pytest.raises(sf.SalesforceRetryableError):
+            create()
+
+    @pytest.mark.parametrize("status_code", [502, 504])
+    def test_a_gateway_error_on_the_create_is_unconfirmed_not_retried(self, api, status_code):
+        # The gateway can give up after Salesforce saved the records.
+        api.register_uri("POST", COMPOSITE_URL, status_code=status_code, text="")
+        with pytest.raises(sf.SalesforceUnconfirmedError, match="check Salesforce before resending"):
+            create()
+
+    @pytest.mark.parametrize("exception", [requests.ReadTimeout, requests.ConnectionError])
+    def test_a_network_error_after_sending_the_create_is_unconfirmed(self, api, exception):
+        api.register_uri("POST", COMPOSITE_URL, exc=exception)
+        with pytest.raises(sf.SalesforceUnconfirmedError) as error:
+            create()
+        # Not chained, so the requests frames holding the token and Lead stay out of Sentry.
+        assert error.value.__cause__ is None
+        assert error.value.__context__ is None
+
+    def test_a_connect_timeout_on_the_create_is_retryable(self, api):
+        # The request never reached Salesforce.
+        api.register_uri("POST", COMPOSITE_URL, exc=requests.ConnectTimeout)
+        with pytest.raises(sf.SalesforceRetryableError):
+            create()
+
+    def test_a_network_error_reading_is_retryable(self, api):
+        api.register_uri("GET", DESCRIBE_URL, exc=requests.ReadTimeout)
+        with pytest.raises(sf.SalesforceRetryableError) as error:
+            describe_lead_fields()
+        assert error.value.__context__ is None
+
+    def test_a_network_error_getting_the_token_is_retryable_and_not_chained(self, api):
+        api.register_uri("POST", TOKEN_URL, exc=requests.ConnectionError)
+        with pytest.raises(sf.SalesforceRetryableError) as error:
+            create()
+        assert error.value.__context__ is None
+        assert "client-secret" not in str(error.value)
+
 
 class TestLeadFields:
     def test_describes_each_field_and_is_cached(self, api):
@@ -125,8 +205,8 @@ class TestLeadFields:
         )
 
         assert describe_lead_fields() == {
-            "FirstName": {"label": "First Name", "type": "string", "values": []},
-            "Priorities__c": {"label": "Firefox Enterprise Priorities", "type": "multipicklist", "values": []},
+            "FirstName": {"label": "First Name", "type": "string", "length": 0, "values": []},
+            "Priorities__c": {"label": "Firefox Enterprise Priorities", "type": "multipicklist", "length": 0, "values": []},
         }
         describe_lead_fields()
         assert len(calls(api, DESCRIBE_URL)) == 1
@@ -154,6 +234,22 @@ class TestLeadFields:
 
         assert describe_lead_fields(["Terms_At__c"])["Terms_At__c"]["type"] == "datetime"
         assert len(calls(api, DESCRIBE_URL)) == 2
+
+    def test_a_field_salesforce_does_not_have_is_refetched_once_per_window(self, api):
+        # A typo or a hidden field would otherwise refetch on every delivery.
+        api.register_uri("GET", DESCRIBE_URL, json={"fields": [{"name": "FirstName", "label": "First Name", "type": "string"}]})
+
+        for _ in range(5):
+            describe_lead_fields(["FirstName", "Gone__c"])
+
+        assert len(calls(api, DESCRIBE_URL)) == 2
+
+    def test_keeps_each_fields_length(self, api):
+        api.register_uri("GET", DESCRIBE_URL, json={"fields": [{"name": "FirstName", "label": "First Name", "type": "string", "length": 40}]})
+        assert describe_lead_fields()["FirstName"]["length"] == 40
+
+    def test_missing_lead_fields_are_matched_case_insensitively(self):
+        assert missing_lead_fields(["firstname", "Gone__c"], {"FirstName": {}}) == ["Gone__c"]
 
     def test_errors_use_the_same_handling(self, api):
         api.register_uri("GET", DESCRIBE_URL, status_code=503, text="[]")
@@ -197,13 +293,20 @@ class TestToken:
             "client_secret": ["client-secret"],
         }
 
-    def test_rejected_token_is_dropped_and_the_error_is_retryable(self, api):
+    def test_rejected_token_is_replaced_and_the_request_sent_once_more(self, api):
+        # Sessions can time out before the cached token does.
         api.register_uri("POST", COMPOSITE_URL, [{"status_code": 401, "text": "[]"}, {"json": CREATED}])
+
+        assert create() == ("00Q1", "00T1")
+        assert len(calls(api, TOKEN_URL)) == 2
+        assert len(calls(api, COMPOSITE_URL)) == 2
+
+    def test_a_token_rejected_twice_is_retryable(self, api):
+        api.register_uri("POST", COMPOSITE_URL, status_code=401, text="[]")
 
         with pytest.raises(sf.SalesforceRetryableError):
             create()
-        assert create() == ("00Q1", "00T1")
-        assert len(calls(api, TOKEN_URL)) == 2
+        assert len(calls(api, COMPOSITE_URL)) == 2
 
     def test_cache_key_is_scoped_to_the_org_and_app(self, api, configured):
         create()
@@ -221,12 +324,38 @@ class TestToken:
         with pytest.raises(sf.SalesforceError, match="not configured"):
             create()
 
-    @pytest.mark.parametrize("url", ["http://test.my.salesforce.com", "https://evil.test", "https://salesforce.com.evil.test"])
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://test.my.salesforce.com",
+            "https://evil.test",
+            "https://salesforce.com.evil.test",
+            # urlparse reports the Salesforce host, but requests connects to evil.test.
+            "https://evil.test\\@x.my.salesforce.com",
+            "https://user:pass@x.my.salesforce.com",
+        ],
+    )
     def test_secret_is_only_sent_to_a_salesforce_host_over_https(self, configured, url):
         configured.SALESFORCE_DOMAIN_URL = url
         with requests_mock.mock() as m, pytest.raises(sf.SalesforceError, match="must be https"):
             create()
         assert m.call_count == 0
+
+    def test_the_token_is_only_sent_to_a_salesforce_instance_url(self, api):
+        api.register_uri("POST", TOKEN_URL, json={"access_token": "tok", "instance_url": "https://evil.test"})
+
+        with pytest.raises(sf.SalesforceError, match="instance_url"):
+            create()
+        assert not calls(api, COMPOSITE_URL)
+
+    def test_the_domain_is_rebuilt_from_its_hostname_and_port(self, configured):
+        configured.SALESFORCE_DOMAIN_URL = "https://test.my.salesforce.com:8443/some/path"
+        with requests_mock.mock() as m:
+            m.register_uri(
+                "POST", "https://test.my.salesforce.com:8443/services/oauth2/token", json={"access_token": "tok", "instance_url": INSTANCE}
+            )
+            m.register_uri("POST", COMPOSITE_URL, json=CREATED)
+            assert create() == ("00Q1", "00T1")
 
 
 class TestToVendorLead:
@@ -248,6 +377,11 @@ class TestToVendorLead:
     def test_static_fallback_stays_when_the_mapped_value_is_blank(self):
         fields = to_vendor_lead({"company": ""}, {"company": "company"}, {"Company": "[not provided]"}, {})
         assert fields == {"Company": "[not provided]"}
+
+    def test_text_is_cut_to_the_salesforce_field_length(self):
+        fields = {"FirstName": {"type": "string", "length": 4}, "Seats__c": {"type": "double", "length": 0}}
+        lead = to_vendor_lead({"first": "Jonathan", "seats": "12345678"}, {"first": "firstname", "seats": "Seats__c"}, None, fields)
+        assert lead == {"firstname": "Jona", "Seats__c": "12345678"}
 
     def test_multi_select_lists_become_semicolon_separated(self):
         assert to_vendor_lead({"interests": ["a", "b"]}, {"interests": "Interests__c"}, None, {}) == {"Interests__c": "a;b"}
@@ -333,3 +467,8 @@ class TestToVendorTask:
         fields = to_vendor_task("s" * 300, {"msg": "x" * 40000}, {"msg": "Msg"}, {}, {}, "", 1)
         assert len(fields["Subject"]) == 255
         assert len(fields["Description"]) == 32000
+
+
+class TestMergeFields:
+    def test_overrides_win_regardless_of_case(self):
+        assert merge_fields({"Company": "x", "LeadSource": "Web"}, {"company": "Acme"}) == {"LeadSource": "Web", "company": "Acme"}

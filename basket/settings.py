@@ -289,7 +289,6 @@ SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
     "country",
     "countryCode",
     "custom_id",
-    "description",
     "email",
     "first_name",
     "firstname",
@@ -299,7 +298,6 @@ SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
     "last_name",
     "lastname",
     "lead_fields",
-    "message",
     "mobile_number",
     "payee_id",
     "payload",
@@ -315,6 +313,30 @@ SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
 ]
 
 SENSITIVE_FIELDS_TO_MASK_PARTIALLY = []
+
+# Masked by exact key in request bodies only: the list above matches substrings, which would also hide message_id and RQ job descriptions.
+SENSITIVE_REQUEST_FIELDS = {"description", "message"}
+
+# Locals here hold submitted form data and Salesforce credentials, which key-based masking can't catch.
+SENTRY_FRAME_VARS_DROPPED_FOR = ("basket.contact.",)
+
+
+def _scrub_event(event, mask):
+    if event is None:
+        return None
+    data = (event.get("request") or {}).get("data")
+    if isinstance(data, dict):
+        for key in data:
+            if key.lower() in SENSITIVE_REQUEST_FIELDS:
+                data[key] = mask
+
+    values = (event.get("exception") or {}).get("values") or []
+    frames = [frame for value in values for frame in (value.get("stacktrace") or {}).get("frames") or []]
+    if any((frame.get("module") or "").startswith(SENTRY_FRAME_VARS_DROPPED_FOR) for frame in frames):
+        for frame in frames:
+            frame.pop("vars", None)
+    return event
+
 
 SENTRY_IGNORE_ERRORS = (
     BrokenPipeError,
@@ -336,7 +358,7 @@ def before_send(event, hint):
         # off_set=3,
     )
     event = processor.process(event, hint)
-    return event
+    return _scrub_event(event, processor.MASK)
 
 
 if not UNITTEST:

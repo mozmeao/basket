@@ -2,7 +2,6 @@ import re
 from unittest.mock import MagicMock, patch
 
 import pytest
-import requests
 
 from basket.contact import intake_tasks
 from basket.contact.backends import salesforce as sf
@@ -126,6 +125,14 @@ class TestDeliverToGsheet:
         assert mock_session.put.call_args.args[0].endswith("/sheet-id/values/'Responses'!A2")
         submission.refresh_from_db()
         assert submission.status == "delivered"
+
+    def test_an_already_delivered_submission_is_not_written_again(self, submission, destination, mock_session):
+        # A late RQ retry after a resend delivered it.
+        FormDelivery.objects.create(submission=submission, destination=destination, status="delivered", row_number=2)
+
+        deliver_to_gsheet(submission.id, destination.id)
+
+        mock_session.put.assert_not_called()
 
     def test_quotes_tab_names_with_spaces_for_a1_notation(self, route, mock_session):
         # "Form Responses 1" is Google Sheets' default tab name.
@@ -492,11 +499,7 @@ class TestDeliverToSalesforce:
 
     @pytest.mark.parametrize(
         "exception",
-        [
-            sf.SalesforceRetryableError("down"),
-            requests.ConnectionError("no route"),
-            requests.ConnectTimeout("never sent"),
-        ],
+        [sf.SalesforceRetryableError("down"), RuntimeError("bug")],
     )
     def test_transient_errors_mark_failed_and_reraise_for_a_retry(self, salesforce_submission, salesforce_destination, mock_salesforce, exception):
         mock_salesforce.side_effect = exception
@@ -510,9 +513,9 @@ class TestDeliverToSalesforce:
         salesforce_submission.refresh_from_db()
         assert salesforce_submission.status == "failed"
 
-    def test_a_timeout_on_the_create_is_recorded_without_retrying(self, salesforce_submission, salesforce_destination, mock_salesforce):
+    def test_an_unconfirmed_create_is_recorded_without_retrying(self, salesforce_submission, salesforce_destination, mock_salesforce):
         # Salesforce may have saved the Lead, so an automatic retry could log it twice.
-        mock_salesforce.side_effect = requests.ReadTimeout("slow")
+        mock_salesforce.side_effect = sf.SalesforceUnconfirmedError("Lead may exist: check Salesforce before resending")
 
         with patch.object(intake_tasks, "sentry_capture") as sentry_capture:
             deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)  # must not raise
@@ -522,14 +525,29 @@ class TestDeliverToSalesforce:
         assert delivery.status == "failed"
         assert "check Salesforce before resending" in delivery.error
 
-    def test_a_timeout_describing_fields_is_retried(self, salesforce_submission, salesforce_destination, mock_salesforce):
-        # Nothing was created yet, so a retry is safe.
-        with patch.object(intake_tasks, "describe_lead_fields", side_effect=requests.ReadTimeout("slow")):
-            with pytest.raises(requests.ReadTimeout):
-                deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+    def test_a_field_missing_from_salesforce_is_a_permanent_config_error(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        salesforce_destination.field_map = {**salesforce_destination.field_map, "phone": "Phone__c"}
+        salesforce_destination.save()
+
+        with patch.object(intake_tasks, "sentry_capture"):
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)  # must not raise
 
         mock_salesforce.assert_not_called()
-        assert FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination).status == "failed"
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert delivery.status == "failed"
+        assert delivery.error == "Lead fields not found, or hidden from the Salesforce integration user: Phone__c"
+
+    def test_timestamps_replace_a_mapped_field_spelled_differently(self, route, salesforce_destination, mock_salesforce):
+        salesforce_destination.config = {**salesforce_destination.config, "timestamp_fields": {"opt_in": "website_terms_accepted_date__c"}}
+        salesforce_destination.field_map = {**salesforce_destination.field_map, "accepted_on": "Website_Terms_Accepted_Date__c"}
+        salesforce_destination.save()
+        submission = FormSubmission.objects.create(route=route, payload={"data": {"last_name": "Doe", "opt_in": "on", "accepted_on": "x"}})
+
+        deliver_to_salesforce(submission.id, salesforce_destination.id)
+
+        lead_fields = mock_salesforce.call_args.args[0]
+        assert "Website_Terms_Accepted_Date__c" not in lead_fields
+        assert lead_fields["website_terms_accepted_date__c"] == submission.received_at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def test_error_text_is_truncated(self, salesforce_submission, salesforce_destination, mock_salesforce):
         mock_salesforce.side_effect = sf.SalesforceRetryableError("x" * 5000)
