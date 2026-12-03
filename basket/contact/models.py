@@ -85,8 +85,9 @@ class FormDestination(models.Model):
             raise ValidationError({"config": "salesforce config must be a JSON object."})
 
         static_fields = self.config.get("static_fields", {})
-        if not isinstance(static_fields, dict) or any(not isinstance(value, str) for value in static_fields.values()):
-            raise ValidationError({"config": "salesforce static_fields must be a JSON object of Salesforce field name to text."})
+        # Blank values would count toward the required fields but leave them empty in Salesforce.
+        if not isinstance(static_fields, dict) or any(not isinstance(value, str) or not value.strip() for value in static_fields.values()):
+            raise ValidationError({"config": "salesforce static_fields must be a JSON object of Salesforce field name to non-empty text."})
 
         task_subject = self.config.get("task_subject")
         if task_subject is not None and (not isinstance(task_subject, str) or not task_subject.strip()):
@@ -125,8 +126,11 @@ class FormDelivery(models.Model):
     destination = models.ForeignKey(FormDestination, on_delete=models.CASCADE, related_name="deliveries")
     status = models.CharField(max_length=20, choices=STATUS, default="queued")
     row_number = models.PositiveIntegerField(null=True, blank=True)
-    external_id = models.CharField(max_length=64, blank=True, help_text="salesforce: id of the Lead created for this submission.")
-    error = models.TextField(blank=True, help_text="Reason for the last failed attempt; cleared once delivered.")
+    # db_default so inserts from pods still on the old code don't fail mid-deploy.
+    external_id = models.CharField(
+        max_length=64, blank=True, default="", db_default="", help_text="salesforce: id of the Lead created for this submission."
+    )
+    error = models.TextField(blank=True, default="", db_default="", help_text="Reason for the last failed attempt; cleared once delivered.")
 
     class Meta:
         unique_together = ("submission", "destination")

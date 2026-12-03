@@ -40,7 +40,6 @@ def test_pre_sentry_sanitisation__before_send_setup():
         "country",
         "countryCode",
         "custom_id",
-        "description",
         "email",
         "first_name",
         "firstname",
@@ -50,7 +49,6 @@ def test_pre_sentry_sanitisation__before_send_setup():
         "last_name",
         "lastname",
         "lead_fields",
-        "message",
         "mobile_number",
         "payee_id",
         "payload",
@@ -95,14 +93,12 @@ example_unsanitised_data = {
     "country": "These items are on our blocklist and should be removed entirely",
     "countryCode": "These items are on our blocklist and should be removed entirely",
     "company": "These items are on our blocklist and should be removed entirely",
-    "description": "These items are on our blocklist and should be removed entirely",
     "firstname": "These items are on our blocklist and should be removed entirely",
     "lastname": "These items are on our blocklist and should be removed entirely",
     "lead_fields": "These items are on our blocklist and should be removed entirely",
     "payload": "These items are on our blocklist and should be removed entirely",
     "phone": "These items are on our blocklist and should be removed entirely",
     "job_title": "These items are on our blocklist and should be removed entirely",
-    "message": "These items are on our blocklist and should be removed entirely",
     "task_fields": "These items are on our blocklist and should be removed entirely",
 }
 
@@ -132,14 +128,12 @@ expected_sanitised_data = {
     "country": "********",
     "countryCode": "********",
     "company": "********",
-    "description": "********",
     "firstname": "********",
     "lastname": "********",
     "lead_fields": "********",
     "payload": "********",
     "phone": "********",
     "job_title": "********",
-    "message": "********",
     "task_fields": "********",
 }
 
@@ -206,6 +200,34 @@ def test_pre_sentry_sanitisation(shared_datadir):
     stringified = json.dumps(output)
 
     assert "blocklist" not in stringified
+
+
+def _event(module, request_data=None):
+    return {
+        "request": {"data": request_data or {}},
+        "exception": {
+            "values": [{"stacktrace": {"frames": [{"module": "requests.api", "vars": {"body": "x"}}, {"module": module, "vars": {"data": "x"}}]}}]
+        },
+        "extra": {"rq-job": {"description": "basket.news.tasks.fxa_login(...)"}},
+    }
+
+
+def test_pre_sentry_sanitisation__message_and_description_are_masked_by_exact_key_in_request_bodies():
+    output = before_send(_event("basket.news.tasks", {"message": "free text", "Description": "free text", "message_id": "m1"}), None)
+
+    assert output["request"]["data"] == {"message": "********", "Description": "********", "message_id": "m1"}
+    assert output["extra"]["rq-job"]["description"] == "basket.news.tasks.fxa_login(...)"
+
+
+def test_pre_sentry_sanitisation__contact_frames_drop_every_local():
+    # requests frames hold the Salesforce secret and token under keys masking can't recognise.
+    frames = before_send(_event("basket.contact.intake_tasks"), None)["exception"]["values"][0]["stacktrace"]["frames"]
+    assert all("vars" not in frame for frame in frames)
+
+
+def test_pre_sentry_sanitisation__other_frames_keep_their_locals():
+    frames = before_send(_event("basket.news.tasks"), None)["exception"]["values"][0]["stacktrace"]["frames"]
+    assert [frame["vars"] for frame in frames] == [{"body": "x"}, {"data": "x"}]
 
 
 def test_is_valid_uuid():

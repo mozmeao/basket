@@ -77,12 +77,16 @@ class TestTestDeliveryAction:
 
         with (
             patch.object(intake_tasks, "create_lead_with_task") as create_lead_with_task,
-            patch.object(intake_tasks, "describe_lead_fields", return_value={}),
+            patch.object(
+                intake_tasks,
+                "describe_lead_fields",
+                return_value={name: {"label": name, "type": "string", "values": []} for name in ("Email", "LastName", "Company")},
+            ),
             patch("basket.contact.admin.sample_lead_values", return_value={}),
             patch.object(intake_tasks, "sentry_capture"),
             patch.object(admin_instance, "message_user") as message_user,
         ):
-            create_lead_with_task.side_effect = sf.SalesforceError('[{"errorCode": "DUPLICATES_DETECTED"}]')
+            create_lead_with_task.side_effect = sf.SalesforceError("Salesforce HTTP 400: DUPLICATES_DETECTED")
             admin_instance.test_delivery(request, FormRoute.objects.filter(pk=route.pk))
 
         message, level = message_user.call_args.args[1:3]
@@ -309,6 +313,20 @@ class TestResendFailedDeliveriesAction:
 
         gsheet_task.delay.assert_called_once()
         assert FormDelivery.objects.get(submission=submission).status == "queued"
+
+    def test_a_failed_enqueue_puts_the_delivery_back_to_failed(self, admin_instance, rf, route, submission):
+        # Otherwise it would sit in queued with no job, where resend can't find it.
+        FormDelivery.objects.create(submission=submission, destination=self.destination(route, "gsheet"), status="failed")
+        gsheet_task = MagicMock()
+        gsheet_task.delay.side_effect = ConnectionError("redis down")
+
+        message_user = self.resend(admin_instance, rf, submission, gsheet_task, MagicMock())
+
+        assert FormDelivery.objects.get(submission=submission).status == "failed"
+        message, level = message_user.call_args.args[1:3]
+        assert message_user.call_count == 1
+        assert "Could not queue gsheet for resend: redis down" in message
+        assert level == messages.ERROR
 
     @pytest.mark.parametrize(("perms", "allowed"), [(set(), False), ({"contact.change_formdelivery"}, True)])
     def test_resend_needs_change_permission_on_deliveries(self, admin_instance, rf, perms, allowed):

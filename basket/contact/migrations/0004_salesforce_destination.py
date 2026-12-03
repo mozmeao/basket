@@ -12,12 +12,14 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="formdelivery",
             name="error",
-            field=models.TextField(blank=True, help_text="Reason for the last failed attempt; cleared once delivered."),
+            field=models.TextField(blank=True, db_default="", default="", help_text="Reason for the last failed attempt; cleared once delivered."),
         ),
         migrations.AddField(
             model_name="formdelivery",
             name="external_id",
-            field=models.CharField(blank=True, help_text="salesforce: id of the Lead created for this submission.", max_length=64),
+            field=models.CharField(
+                blank=True, db_default="", default="", help_text="salesforce: id of the Lead created for this submission.", max_length=64
+            ),
         ),
         migrations.AlterField(
             model_name="formdestination",

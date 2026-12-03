@@ -92,18 +92,25 @@ class FormSubmissionAdmin(admin.ModelAdmin):
     )
     def resend_failed_deliveries(self, request, queryset):
         failed = FormDelivery.objects.filter(submission__in=queryset, status="failed", destination__active=True).select_related("destination")
-        resent = 0
+        resent = not_queued = 0
         for delivery in failed:
             task = DELIVERY_TASKS.get(delivery.destination.dest_type)
             # Claim the row first so a double click can't enqueue it twice.
             if task is None or not FormDelivery.objects.filter(pk=delivery.pk, status="failed").update(status="queued"):
                 continue
-            task.delay(delivery.submission_id, delivery.destination_id)
+            try:
+                task.delay(delivery.submission_id, delivery.destination_id)
+            except Exception as exc:
+                # Back to failed so it can be resent, unless a job got to it in the meantime.
+                FormDelivery.objects.filter(pk=delivery.pk, status="queued").update(status="failed")
+                self.message_user(request, f"Could not queue {delivery.destination.label} for resend: {exc}", messages.ERROR)
+                not_queued += 1
+                continue
             resent += 1
 
         if resent:
             self.message_user(request, f"Queued {resent} failed deliver{'y' if resent == 1 else 'ies'} to resend.", messages.SUCCESS)
-        else:
+        elif not not_queued:
             self.message_user(request, "No failed deliveries to resend for the selected submissions.", messages.WARNING)
 
     def has_resend_permission(self, request):
