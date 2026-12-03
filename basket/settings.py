@@ -5,6 +5,7 @@ import socket
 import struct
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import dj_database_url
 import django_cache_url
@@ -317,6 +318,9 @@ SENSITIVE_FIELDS_TO_MASK_PARTIALLY = []
 # Masked by exact key in request bodies only: the list above matches substrings, which would also hide message_id and RQ job descriptions.
 SENSITIVE_REQUEST_FIELDS = {"description", "message"}
 
+# Request bodies on these paths are masked whole, apart from form_id.
+SENTRY_BODY_MASKED_FOR = ("/api/v1/intake/",)
+
 # Locals here hold submitted form data and Salesforce credentials, which key-based masking can't catch.
 SENTRY_FRAME_VARS_DROPPED_FOR = ("basket.contact.",)
 
@@ -335,7 +339,12 @@ def _scrub_event(event, mask):
         return None
     request = event.get("request")
     if isinstance(request, dict) and "data" in request:
-        request["data"] = _mask_request_fields(request["data"], mask)
+        if urlparse(request.get("url") or "").path.startswith(SENTRY_BODY_MASKED_FOR):
+            # Intake data takes any key a CMS form sends, so no field list can cover it; keep only form_id.
+            body = request["data"]
+            request["data"] = {"form_id": body.get("form_id"), "data": mask} if isinstance(body, dict) else mask
+        else:
+            request["data"] = _mask_request_fields(request["data"], mask)
 
     values = (event.get("exception") or {}).get("values") or []
     frames = [frame for value in values for frame in (value.get("stacktrace") or {}).get("frames") or []]
