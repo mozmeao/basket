@@ -137,7 +137,14 @@ def _request(method, path, json=None, creates=False):
         raise SalesforceUnconfirmedError(f"{_UNCONFIRMED} (HTTP {response.status_code})")
     if response.status_code != 200:
         _raise_for(response.status_code, response.text)
-    return response.json()
+    try:
+        return response.json()
+    except ValueError:
+        pass
+    # Raised outside the except block so the decoder's frames, holding the response text, aren't chained.
+    if creates:
+        raise SalesforceUnconfirmedError(f"{_UNCONFIRMED} (unreadable response)")
+    raise SalesforceRetryableError("Salesforce returned an unreadable response")
 
 
 def describe_lead_fields(names=()):
@@ -208,13 +215,19 @@ def create_lead_with_task(lead_fields, task_fields):
     )
 
     # Composite answers 200 even when a subrequest fails; the others then report PROCESSING_HALTED.
-    results = body["compositeResponse"]
-    failures = [result for result in results if result["httpStatusCode"] >= 400]
+    try:
+        results = body["compositeResponse"]
+        failures = [result for result in results if result["httpStatusCode"] >= 400]
+        ids = {result["referenceId"]: result["body"]["id"] for result in results if not failures}
+    except (KeyError, TypeError, AttributeError):
+        failures, ids = None, {}
     if failures:
         failure = next((result for result in failures if "PROCESSING_HALTED" not in json.dumps(result["body"])), failures[0])
         _raise_for(failure["httpStatusCode"], json.dumps(failure["body"]))
 
-    ids = {result["referenceId"]: result["body"]["id"] for result in results}
+    # A 200 we can't read may still have created both records, so it isn't retried.
+    if "lead" not in ids or "task" not in ids:
+        raise SalesforceUnconfirmedError(f"{_UNCONFIRMED} (unreadable response)")
     return ids["lead"], ids["task"]
 
 

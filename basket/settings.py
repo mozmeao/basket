@@ -321,14 +321,21 @@ SENSITIVE_REQUEST_FIELDS = {"description", "message"}
 SENTRY_FRAME_VARS_DROPPED_FOR = ("basket.contact.",)
 
 
+def _mask_request_fields(value, mask):
+    # Recursive, since intake requests nest the form fields under "data".
+    if isinstance(value, dict):
+        return {key: mask if str(key).lower() in SENSITIVE_REQUEST_FIELDS else _mask_request_fields(item, mask) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_request_fields(item, mask) for item in value]
+    return value
+
+
 def _scrub_event(event, mask):
     if event is None:
         return None
-    data = (event.get("request") or {}).get("data")
-    if isinstance(data, dict):
-        for key in data:
-            if key.lower() in SENSITIVE_REQUEST_FIELDS:
-                data[key] = mask
+    request = event.get("request")
+    if isinstance(request, dict) and "data" in request:
+        request["data"] = _mask_request_fields(request["data"], mask)
 
     values = (event.get("exception") or {}).get("values") or []
     frames = [frame for value in values for frame in (value.get("stacktrace") or {}).get("frames") or []]
