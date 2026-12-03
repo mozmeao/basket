@@ -5,6 +5,7 @@ import socket
 import struct
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import dj_database_url
 import django_cache_url
@@ -243,6 +244,12 @@ INTAKE_RATE_LIMIT = config("INTAKE_RATE_LIMIT", default="60/m")
 ENTERPRISE_CONTACT_SINK = config("ENTERPRISE_CONTACT_SINK", default="google_sheets")
 GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID = config("GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID", default="")
 GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON = config("GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON", default="")
+# Salesforce My Domain URL ending in .my.salesforce.com (not -setup or lightning hosts).
+SALESFORCE_DOMAIN_URL = config("SALESFORCE_DOMAIN_URL", default="")
+SALESFORCE_CLIENT_ID = config("SALESFORCE_CLIENT_ID", default="")
+SALESFORCE_CLIENT_SECRET = config("SALESFORCE_CLIENT_SECRET", default="")
+SALESFORCE_API_VERSION = config("SALESFORCE_API_VERSION", default="68.0")
+SALESFORCE_TOKEN_CACHE_SECONDS = config("SALESFORCE_TOKEN_CACHE_SECONDS", parser=int, default="1800")
 
 # RQ configuration.
 RQ_RESULT_TTL = config("RQ_RESULT_TTL", parser=int, default="0")  # Ignore results.
@@ -279,19 +286,27 @@ K8S_POD_NAME = config("K8S_POD_NAME", default="")
 # https://github.com/laiyongtao/sentry-processor
 SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
     "amo_id",
+    "company",
     "country",
     "countryCode",
     "custom_id",
     "email",
     "first_name",
+    "firstname",
     "fxa_id",
     "ip_address",
+    "job_title",
     "last_name",
+    "lastname",
+    "lead_fields",
     "mobile_number",
     "payee_id",
+    "payload",
+    "phone",
     "primary_email",
     "remote_addr",
     "remoteaddresschain",
+    "task_fields",
     "token",
     "uid",
     "user",
@@ -299,6 +314,45 @@ SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
 ]
 
 SENSITIVE_FIELDS_TO_MASK_PARTIALLY = []
+
+# Masked by exact key in request bodies only: the list above matches substrings, which would also hide message_id and RQ job descriptions.
+SENSITIVE_REQUEST_FIELDS = {"description", "message"}
+
+# Request bodies on these paths are masked whole, apart from form_id.
+SENTRY_BODY_MASKED_FOR = ("/api/v1/intake/",)
+
+# Locals here hold submitted form data and Salesforce credentials, which key-based masking can't catch.
+SENTRY_FRAME_VARS_DROPPED_FOR = ("basket.contact.",)
+
+
+def _mask_request_fields(value, mask):
+    # Recursive, since intake requests nest the form fields under "data".
+    if isinstance(value, dict):
+        return {key: mask if str(key).lower() in SENSITIVE_REQUEST_FIELDS else _mask_request_fields(item, mask) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_request_fields(item, mask) for item in value]
+    return value
+
+
+def _scrub_event(event, mask):
+    if event is None:
+        return None
+    request = event.get("request")
+    if isinstance(request, dict) and "data" in request:
+        if urlparse(request.get("url") or "").path.startswith(SENTRY_BODY_MASKED_FOR):
+            # Intake data takes any key a CMS form sends, so no field list can cover it; keep only form_id.
+            body = request["data"]
+            request["data"] = {"form_id": body.get("form_id"), "data": mask} if isinstance(body, dict) else mask
+        else:
+            request["data"] = _mask_request_fields(request["data"], mask)
+
+    values = (event.get("exception") or {}).get("values") or []
+    frames = [frame for value in values for frame in (value.get("stacktrace") or {}).get("frames") or []]
+    if any((frame.get("module") or "").startswith(SENTRY_FRAME_VARS_DROPPED_FOR) for frame in frames):
+        for frame in frames:
+            frame.pop("vars", None)
+    return event
+
 
 SENTRY_IGNORE_ERRORS = (
     BrokenPipeError,
@@ -320,7 +374,7 @@ def before_send(event, hint):
         # off_set=3,
     )
     event = processor.process(event, hint)
-    return event
+    return _scrub_event(event, processor.MASK)
 
 
 if not UNITTEST:

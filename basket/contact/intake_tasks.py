@@ -8,12 +8,24 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
 
 from basket.base.decorators import rq_task
+from basket.base.rq import sentry_capture
 
+from .backends.salesforce import (
+    SalesforceError,
+    create_lead_with_task,
+    describe_lead_fields,
+    merge_fields,
+    missing_lead_fields,
+    to_vendor_lead,
+    to_vendor_task,
+    to_vendor_timestamps,
+)
 from .models import FormDelivery, FormDestination, FormSubmission
 
 _SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 _VALUES_URL = "https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values/{range}"
 _REQUEST_TIMEOUT_SECONDS = 10
+_ERROR_MAX_LENGTH = 2000
 
 
 def _get_session() -> AuthorizedSession:
@@ -107,12 +119,15 @@ def _write_row(session: AuthorizedSession, sheet_id: str, tab: str, row_number: 
     response.raise_for_status()
 
 
-def _record_outcome(delivery: FormDelivery, status: str) -> None:
+def _record_outcome(delivery: FormDelivery, status: str, error="", **fields) -> None:
     # Locked so concurrent destination tasks can't race on the rollup.
     with transaction.atomic():
         submission = FormSubmission.objects.select_for_update().get(pk=delivery.submission_id)
         delivery.status = status
-        delivery.save(update_fields=["status"])
+        delivery.error = str(error)[:_ERROR_MAX_LENGTH]
+        for name, value in fields.items():
+            setattr(delivery, name, value)
+        delivery.save(update_fields=["status", "error", *fields])
         statuses = set(submission.deliveries.values_list("status", flat=True))
         if "failed" in statuses:
             submission.status = "failed"
@@ -128,6 +143,9 @@ def deliver_to_gsheet(submission_id, destination_id):
     submission = FormSubmission.objects.get(pk=submission_id)
     destination = FormDestination.objects.get(pk=destination_id)
     delivery, _created = FormDelivery.objects.get_or_create(submission=submission, destination=destination)
+    # A late RQ retry after a resend already delivered it would otherwise write a second row.
+    if delivery.status == "delivered":
+        return
 
     try:
         session = _get_session()
@@ -145,8 +163,55 @@ def deliver_to_gsheet(submission_id, destination_id):
             delivery.row_number = None
             row_number = _claim_row(session, delivery, sheet_id, tab)
         _write_row(session, sheet_id, tab, row_number, row)
-    except Exception:
-        _record_outcome(delivery, "failed")
+    except Exception as exc:
+        _record_outcome(delivery, "failed", error=exc)
         raise
 
     _record_outcome(delivery, "delivered")
+
+
+@rq_task
+def deliver_to_salesforce(submission_id, destination_id):
+    submission = FormSubmission.objects.get(pk=submission_id)
+    destination = FormDestination.objects.get(pk=destination_id)
+    FormDelivery.objects.get_or_create(submission=submission, destination=destination)
+
+    retry = None
+    # Locked through the call so an RQ retry and an admin resend can't both create a Lead.
+    with transaction.atomic():
+        delivery = FormDelivery.objects.select_for_update().get(submission=submission, destination=destination)
+        if delivery.status == "delivered":
+            return
+
+        try:
+            data = submission.payload["data"]
+            config = destination.config
+            subject = config.get("task_subject") or f"Form submission: {submission.route.name}"
+            timestamp_fields = config.get("timestamp_fields", {})
+            names = [*destination.field_map.values(), *timestamp_fields.values()]
+            fields = describe_lead_fields(names)
+            # A typo, or a field hidden from the integration user, fails every delivery until the config changes.
+            missing = missing_lead_fields(names, fields)
+            if missing:
+                raise SalesforceError(f"Lead fields not found, or hidden from the Salesforce integration user: {', '.join(missing)}")
+            timestamps = to_vendor_timestamps(data, timestamp_fields, submission.received_at, fields)
+            lead_id, _task_id = create_lead_with_task(
+                merge_fields(to_vendor_lead(data, destination.field_map, config.get("static_fields"), fields), timestamps),
+                to_vendor_task(subject, data, destination.field_map, timestamps, fields, submission.source_url, submission.id),
+            )
+        except SalesforceError as exc:
+            sentry_capture(exc, "failed")
+            _record_outcome(delivery, "failed", error=exc)
+            return
+        except Exception as exc:
+            _record_outcome(delivery, "failed", error=exc)
+            retry = exc
+        else:
+            _record_outcome(delivery, "delivered", external_id=lead_id)
+
+    # Raised after commit so the failed status isn't rolled back.
+    if retry is not None:
+        raise retry
+
+
+DELIVERY_TASKS = {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce}

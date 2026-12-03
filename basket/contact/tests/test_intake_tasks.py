@@ -3,7 +3,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from basket.contact.intake_tasks import _build_row, _claim_row, deliver_to_gsheet
+from basket.contact import intake_tasks
+from basket.contact.backends import salesforce as sf
+from basket.contact.intake_tasks import DELIVERY_TASKS, _build_row, _claim_row, deliver_to_gsheet, deliver_to_salesforce
 from basket.contact.models import FormDelivery, FormDestination, FormRoute, FormSubmission
 
 
@@ -124,6 +126,14 @@ class TestDeliverToGsheet:
         submission.refresh_from_db()
         assert submission.status == "delivered"
 
+    def test_an_already_delivered_submission_is_not_written_again(self, submission, destination, mock_session):
+        # A late RQ retry after a resend delivered it.
+        FormDelivery.objects.create(submission=submission, destination=destination, status="delivered", row_number=2)
+
+        deliver_to_gsheet(submission.id, destination.id)
+
+        mock_session.put.assert_not_called()
+
     def test_quotes_tab_names_with_spaces_for_a1_notation(self, route, mock_session):
         # "Form Responses 1" is Google Sheets' default tab name.
         destination = FormDestination.objects.create(
@@ -209,6 +219,17 @@ class TestDeliverToGsheet:
 
         submission.refresh_from_db()
         assert submission.status == "failed"
+        assert FormDelivery.objects.get(submission=submission, destination=destination).error == "boom"
+
+    def test_success_clears_the_error_from_an_earlier_attempt(self, submission, destination, mock_session):
+        mock_session.put.return_value.raise_for_status.side_effect = Exception("boom")
+        with pytest.raises(Exception, match="boom"):
+            deliver_to_gsheet(submission.id, destination.id)
+
+        mock_session.put.return_value.raise_for_status.side_effect = None
+        deliver_to_gsheet(submission.id, destination.id)
+
+        assert FormDelivery.objects.get(submission=submission, destination=destination).error == ""
 
     def test_retry_after_write_failure_reuses_the_same_claimed_row(self, submission, destination, mock_session):
         # Regression: RQ retries from scratch, which used to claim a fresh row each time.
@@ -355,3 +376,204 @@ class TestDeliverToGsheet:
         delivery = FormDelivery.objects.get(submission=submission, destination=destination)
         assert delivery.status == "failed"
         assert delivery.row_number is None
+
+
+class TestDeliveryTasks:
+    def test_every_dest_type_maps_to_its_task(self):
+        assert DELIVERY_TASKS == {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce}
+
+
+@pytest.fixture
+def salesforce_destination(route):
+    return FormDestination.objects.create(
+        route=route,
+        dest_type="salesforce",
+        label="Salesforce",
+        config={"static_fields": {"Company": "[not provided]"}},
+        field_map={"email": "Email", "last_name": "LastName"},
+        active=True,
+    )
+
+
+@pytest.fixture
+def salesforce_submission(route):
+    payload = {"data": {"email": "a@b.com", "last_name": "Doe", "ignored": "x"}, "source_url": "https://example.com/form"}
+    return FormSubmission.objects.create(route=route, payload=payload, source_url="https://example.com/form")
+
+
+@pytest.fixture
+def mock_salesforce():
+    with (
+        patch.object(intake_tasks, "create_lead_with_task") as mock,
+        patch.object(
+            intake_tasks,
+            "describe_lead_fields",
+            return_value={
+                "Email": {"label": "Email", "type": "email", "values": []},
+                "LastName": {"label": "Last Name", "type": "string", "values": []},
+                "Website_Terms_Accepted__c": {"label": "Website Terms Accepted", "type": "boolean", "values": []},
+                "Website_Terms_Accepted_Date__c": {"label": "Website Terms Accepted Date", "type": "datetime", "values": []},
+            },
+        ),
+    ):
+        mock.return_value = ("00Q1", "00T1")
+        yield mock
+
+
+@pytest.mark.django_db
+class TestDeliverToSalesforce:
+    def test_logs_the_submission_and_marks_delivered(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        lead_fields, task_fields = mock_salesforce.call_args.args
+        assert lead_fields == {"Company": "[not provided]", "Email": "a@b.com", "LastName": "Doe"}
+        assert task_fields["Subject"] == "Form submission: Enterprise Contact"
+        assert task_fields["Status"] == "Completed"
+        assert task_fields["Description"].splitlines() == [
+            "Email: a@b.com",
+            "Last Name: Doe",
+            "Source URL: https://example.com/form",
+            f"Basket submission ID: {salesforce_submission.id}",
+        ]
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert (delivery.status, delivery.external_id, delivery.error) == ("delivered", "00Q1", "")
+        salesforce_submission.refresh_from_db()
+        assert salesforce_submission.status == "delivered"
+
+    def test_a_ticked_terms_checkbox_sets_the_checkbox_and_the_acceptance_time(self, route, salesforce_destination, mock_salesforce):
+        salesforce_destination.config = {**salesforce_destination.config, "timestamp_fields": {"opt_in": "Website_Terms_Accepted_Date__c"}}
+        salesforce_destination.field_map = {**salesforce_destination.field_map, "opt_in": "Website_Terms_Accepted__c"}
+        salesforce_destination.save()
+        submission = FormSubmission.objects.create(route=route, payload={"data": {"last_name": "Doe", "opt_in": "on"}})
+
+        deliver_to_salesforce(submission.id, salesforce_destination.id)
+
+        lead_fields, task_fields = mock_salesforce.call_args.args
+        accepted = submission.received_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert lead_fields["Website_Terms_Accepted__c"] is True
+        assert lead_fields["Website_Terms_Accepted_Date__c"] == accepted
+        assert lead_fields["LastName"] == "Doe"
+        assert f"Website Terms Accepted Date: {accepted}" in task_fields["Description"]
+
+    def test_task_subject_can_be_overridden_in_config(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        salesforce_destination.config = {**salesforce_destination.config, "task_subject": "Contact sales form"}
+        salesforce_destination.save()
+
+        deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        assert mock_salesforce.call_args.args[1]["Subject"] == "Contact sales form"
+
+    def test_submission_without_an_email_is_still_delivered(self, route, salesforce_destination, mock_salesforce):
+        submission = FormSubmission.objects.create(route=route, payload={"data": {"last_name": "Doe"}})
+
+        deliver_to_salesforce(submission.id, salesforce_destination.id)
+
+        assert "Email" not in mock_salesforce.call_args.args[0]
+        assert FormDelivery.objects.get(submission=submission, destination=salesforce_destination).status == "delivered"
+
+    def test_an_already_delivered_submission_is_not_sent_again(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        FormDelivery.objects.create(submission=salesforce_submission, destination=salesforce_destination, status="delivered", external_id="00Q1")
+
+        deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        mock_salesforce.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "exception",
+        [sf.SalesforceError],
+    )
+    def test_permanent_errors_are_recorded_without_retrying(self, salesforce_submission, salesforce_destination, mock_salesforce, exception):
+        error = exception('[{"errorCode": "DUPLICATES_DETECTED"}]')
+        mock_salesforce.side_effect = error
+
+        with patch.object(intake_tasks, "sentry_capture") as sentry_capture:
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)  # must not raise: a retry can't fix it
+
+        sentry_capture.assert_called_once()
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert delivery.status == "failed"
+        assert delivery.error == str(error)
+        assert delivery.external_id == ""
+        salesforce_submission.refresh_from_db()
+        assert salesforce_submission.status == "failed"
+
+    @pytest.mark.parametrize(
+        "exception",
+        [sf.SalesforceRetryableError("down"), RuntimeError("bug")],
+    )
+    def test_transient_errors_mark_failed_and_reraise_for_a_retry(self, salesforce_submission, salesforce_destination, mock_salesforce, exception):
+        mock_salesforce.side_effect = exception
+
+        with pytest.raises(type(exception)):
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert delivery.status == "failed"
+        assert delivery.error == str(exception)
+        salesforce_submission.refresh_from_db()
+        assert salesforce_submission.status == "failed"
+
+    def test_an_unconfirmed_create_is_recorded_without_retrying(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        # Salesforce may have saved the Lead, so an automatic retry could log it twice.
+        mock_salesforce.side_effect = sf.SalesforceUnconfirmedError("Lead may exist: check Salesforce before resending")
+
+        with patch.object(intake_tasks, "sentry_capture") as sentry_capture:
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)  # must not raise
+
+        sentry_capture.assert_called_once()
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert delivery.status == "failed"
+        assert "check Salesforce before resending" in delivery.error
+
+    def test_a_field_missing_from_salesforce_is_a_permanent_config_error(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        salesforce_destination.field_map = {**salesforce_destination.field_map, "phone": "Phone__c"}
+        salesforce_destination.save()
+
+        with patch.object(intake_tasks, "sentry_capture"):
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)  # must not raise
+
+        mock_salesforce.assert_not_called()
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert delivery.status == "failed"
+        assert delivery.error == "Lead fields not found, or hidden from the Salesforce integration user: Phone__c"
+
+    def test_timestamps_replace_a_mapped_field_spelled_differently(self, route, salesforce_destination, mock_salesforce):
+        salesforce_destination.config = {**salesforce_destination.config, "timestamp_fields": {"opt_in": "website_terms_accepted_date__c"}}
+        salesforce_destination.field_map = {**salesforce_destination.field_map, "accepted_on": "Website_Terms_Accepted_Date__c"}
+        salesforce_destination.save()
+        submission = FormSubmission.objects.create(route=route, payload={"data": {"last_name": "Doe", "opt_in": "on", "accepted_on": "x"}})
+
+        deliver_to_salesforce(submission.id, salesforce_destination.id)
+
+        lead_fields = mock_salesforce.call_args.args[0]
+        assert "Website_Terms_Accepted_Date__c" not in lead_fields
+        assert lead_fields["website_terms_accepted_date__c"] == submission.received_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_error_text_is_truncated(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        mock_salesforce.side_effect = sf.SalesforceRetryableError("x" * 5000)
+
+        with pytest.raises(sf.SalesforceRetryableError):
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        assert len(FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination).error) == 2000
+
+    def test_a_retry_that_succeeds_clears_the_failure(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        mock_salesforce.side_effect = [sf.SalesforceRetryableError("down"), ("00Q2", "00T2")]
+
+        with pytest.raises(sf.SalesforceRetryableError):
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+        deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert (delivery.status, delivery.error, delivery.external_id) == ("delivered", "", "00Q2")
+        salesforce_submission.refresh_from_db()
+        assert salesforce_submission.status == "delivered"
+
+    def test_submission_waits_for_a_gsheet_destination_too(self, salesforce_submission, salesforce_destination, destination, mock_salesforce):
+        FormDelivery.objects.create(submission=salesforce_submission, destination=destination)
+        FormDelivery.objects.create(submission=salesforce_submission, destination=salesforce_destination)
+
+        deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        salesforce_submission.refresh_from_db()
+        assert salesforce_submission.status == "queued"

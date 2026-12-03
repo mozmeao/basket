@@ -4,6 +4,8 @@ import uuid
 
 from django.test.utils import override_settings
 
+import pytest
+
 from basket.base.utils import email_is_testing, is_valid_uuid
 from basket.news.utils import generate_token
 from basket.settings import (
@@ -36,19 +38,27 @@ def test_pre_sentry_sanitisation__before_send_setup():
 
     assert SENSITIVE_FIELDS_TO_MASK_ENTIRELY == [
         "amo_id",
+        "company",
         "country",
         "countryCode",
         "custom_id",
         "email",
         "first_name",
+        "firstname",
         "fxa_id",
         "ip_address",
+        "job_title",
         "last_name",
+        "lastname",
+        "lead_fields",
         "mobile_number",
         "payee_id",
+        "payload",
+        "phone",
         "primary_email",
         "remote_addr",
         "remoteaddresschain",
+        "task_fields",
         "token",
         "uid",
         "user",
@@ -84,6 +94,14 @@ example_unsanitised_data = {
     "uid": "These items are on our blocklist and should be removed entirely",
     "country": "These items are on our blocklist and should be removed entirely",
     "countryCode": "These items are on our blocklist and should be removed entirely",
+    "company": "These items are on our blocklist and should be removed entirely",
+    "firstname": "These items are on our blocklist and should be removed entirely",
+    "lastname": "These items are on our blocklist and should be removed entirely",
+    "lead_fields": "These items are on our blocklist and should be removed entirely",
+    "payload": "These items are on our blocklist and should be removed entirely",
+    "phone": "These items are on our blocklist and should be removed entirely",
+    "job_title": "These items are on our blocklist and should be removed entirely",
+    "task_fields": "These items are on our blocklist and should be removed entirely",
 }
 
 expected_sanitised_data = {
@@ -111,6 +129,14 @@ expected_sanitised_data = {
     "uid": "********",
     "country": "********",
     "countryCode": "********",
+    "company": "********",
+    "firstname": "********",
+    "lastname": "********",
+    "lead_fields": "********",
+    "payload": "********",
+    "phone": "********",
+    "job_title": "********",
+    "task_fields": "********",
 }
 
 
@@ -176,6 +202,61 @@ def test_pre_sentry_sanitisation(shared_datadir):
     stringified = json.dumps(output)
 
     assert "blocklist" not in stringified
+
+
+def _event(module, request_data=None):
+    return {
+        "request": {"data": request_data or {}},
+        "exception": {
+            "values": [{"stacktrace": {"frames": [{"module": "requests.api", "vars": {"body": "x"}}, {"module": module, "vars": {"data": "x"}}]}}]
+        },
+        "extra": {"rq-job": {"description": "basket.news.tasks.fxa_login(...)"}},
+    }
+
+
+def test_pre_sentry_sanitisation__message_and_description_are_masked_by_exact_key_in_request_bodies():
+    output = before_send(_event("basket.news.tasks", {"message": "free text", "Description": "free text", "message_id": "m1"}), None)
+
+    assert output["request"]["data"] == {"message": "********", "Description": "********", "message_id": "m1"}
+    assert output["extra"]["rq-job"]["description"] == "basket.news.tasks.fxa_login(...)"
+
+
+@pytest.mark.parametrize(
+    "body", [{"form_id": "enterprise-contact", "data": {"notes": "private details"}, "source_url": "https://x.test/?e=a"}, "raw"]
+)
+def test_pre_sentry_sanitisation__intake_bodies_are_masked_whole_apart_from_form_id(body):
+    # Intake data takes any key a CMS form sends, so a field list can't cover it.
+    event = _event("basket.news.tasks", body)
+    event["request"]["url"] = "https://basket.mozilla.org/api/v1/intake/"
+
+    output = before_send(event, None)
+
+    expected = {"form_id": "enterprise-contact", "data": "********"} if isinstance(body, dict) else "********"
+    assert output["request"]["data"] == expected
+
+
+def test_pre_sentry_sanitisation__nested_request_fields_are_masked_elsewhere():
+    # Regression: a top-level check missed form fields nested under "data".
+    body = {"form_id": "enterprise-contact", "data": {"message": "private text", "message_id": "m1"}, "items": [{"description": "x"}]}
+
+    output = before_send(_event("basket.news.tasks", body), None)
+
+    assert output["request"]["data"] == {
+        "form_id": "enterprise-contact",
+        "data": {"message": "********", "message_id": "m1"},
+        "items": [{"description": "********"}],
+    }
+
+
+def test_pre_sentry_sanitisation__contact_frames_drop_every_local():
+    # requests frames hold the Salesforce secret and token under keys masking can't recognise.
+    frames = before_send(_event("basket.contact.intake_tasks"), None)["exception"]["values"][0]["stacktrace"]["frames"]
+    assert all("vars" not in frame for frame in frames)
+
+
+def test_pre_sentry_sanitisation__other_frames_keep_their_locals():
+    frames = before_send(_event("basket.news.tasks"), None)["exception"]["values"][0]["stacktrace"]["frames"]
+    assert [frame["vars"] for frame in frames] == [{"body": "x"}, {"data": "x"}]
 
 
 def test_is_valid_uuid():
