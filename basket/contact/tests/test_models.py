@@ -6,6 +6,8 @@ import pytest
 from basket.contact.intake_tasks import DELIVERY_TASKS
 from basket.contact.models import DEST_TYPES, STATUS, FormDelivery, FormDestination, FormRoute, FormSubmission
 
+GSHEET_CONFIG = {"sheet_id": "abc", "tab": "Responses"}
+
 
 @pytest.fixture
 def route():
@@ -47,22 +49,22 @@ class TestFormDestination:
 
     def test_clean_accepts_header_text(self, route):
         dest = FormDestination(
-            route=route, dest_type="gsheet", label="Sheet", config={}, field_map={"email": "Business Email", "first_name": "First Name"}
+            route=route, dest_type="gsheet", label="Sheet", config=GSHEET_CONFIG, field_map={"email": "Business Email", "first_name": "First Name"}
         )
         dest.clean()  # should not raise
 
     def test_clean_rejects_empty_string_values(self, route):
-        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={"email": "  "})
+        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config=GSHEET_CONFIG, field_map={"email": "  "})
         with pytest.raises(ValidationError):
             dest.clean()
 
     def test_clean_rejects_non_string_values(self, route):
-        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={"email": 1})
+        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config=GSHEET_CONFIG, field_map={"email": 1})
         with pytest.raises(ValidationError):
             dest.clean()
 
     def test_clean_does_not_crash_when_field_map_is_none(self, route):
-        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config={}, field_map=None)
+        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config=GSHEET_CONFIG, field_map=None)
         dest.clean()  # should not raise
 
     def test_clean_accepts_complete_gsheet_config(self, route):
@@ -89,14 +91,22 @@ class TestFormDestination:
 
     def test_clean_rejects_non_dict_field_map(self, route):
         # Must be a ValidationError, not an AttributeError from .items().
-        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config={}, field_map=["email"])
+        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config=GSHEET_CONFIG, field_map=["email"])
         with pytest.raises(ValidationError):
             dest.clean()
 
     def test_clean_rejects_duplicate_mapped_headers(self, route):
-        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={"email": "Contact", "phone": "Contact"})
+        dest = FormDestination(
+            route=route, dest_type="gsheet", label="Sheet", config=GSHEET_CONFIG, field_map={"email": "Contact", "phone": "Contact"}
+        )
         with pytest.raises(ValidationError):
             dest.clean()
+
+    def test_full_clean_rejects_an_empty_gsheet_config(self, route):
+        # config may be blank for Salesforce, so gsheet must still catch {}.
+        dest = FormDestination(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={"email": "Email"})
+        with pytest.raises(ValidationError, match="sheet_id, tab"):
+            dest.full_clean()
 
 
 SALESFORCE_CONFIG = {}
@@ -181,6 +191,10 @@ class TestSalesforceDestination:
         # full_clean() calls clean() even after required-field errors.
         with pytest.raises(ValidationError, match="LastName, Company"):
             self.make(route, config={}, field_map={}).clean()
+
+    def test_full_clean_accepts_an_empty_config(self, route):
+        # Every config key is optional; JSONField treats {} as blank.
+        self.make(route, config={}).full_clean()  # should not raise
 
 
 @pytest.mark.django_db

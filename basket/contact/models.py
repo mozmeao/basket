@@ -22,10 +22,12 @@ class FormDestination(models.Model):
     dest_type = models.CharField(max_length=20, choices=DEST_TYPES)
     label = models.CharField(max_length=255)
     config = models.JSONField(
+        blank=True,
+        default=dict,
         help_text='gsheet: {"sheet_id": "...", "tab": "Responses"} -- '
         'salesforce: {"static_fields": {"Company": "[not provided]"}, "task_subject": "...", '
         '"timestamp_fields": {"opt_in": "Terms_Accepted_Date__c"}} (all optional; '
-        "timestamp_fields sets the date field to when the submission was received, if the checkbox was ticked)"
+        "timestamp_fields sets the date field to when the submission was received, if the checkbox was ticked)",
     )
     field_map = models.JSONField(
         help_text='gsheet: {"email": "Business Email", "first_name": "First Name"} -- CMS field to the '
@@ -46,8 +48,8 @@ class FormDestination(models.Model):
 
     def clean(self):
         super().clean()
-        # full_clean() calls this even after required-field errors, so values may be empty.
-        if self.dest_type == "gsheet" and self.config:
+        # config may be blank (Salesforce needs no keys), so gsheet checks {} itself.
+        if self.dest_type == "gsheet" and self.config is not None:
             if not isinstance(self.config, dict):
                 raise ValidationError({"config": "gsheet config must be a JSON object."})
             missing = [key for key in ("sheet_id", "tab") if not isinstance(self.config.get(key), str) or not self.config[key].strip()]
@@ -64,13 +66,13 @@ class FormDestination(models.Model):
             self._clean_salesforce_required_fields()
 
     def _clean_field_map(self):
-        target = "header text" if self.dest_type == "gsheet" else "Salesforce field names"
+        target_description = "header text" if self.dest_type == "gsheet" else "Salesforce field names"
         if not isinstance(self.field_map, dict):
-            raise ValidationError({"field_map": f"{self.dest_type} field_map must be a JSON object mapping CMS field to {target}."})
+            raise ValidationError({"field_map": f"{self.dest_type} field_map must be a JSON object mapping CMS field to {target_description}."})
 
         bad = {field: value for field, value in self.field_map.items() if not isinstance(value, str) or not value.strip()}
         if bad:
-            raise ValidationError({"field_map": f"{self.dest_type} field_map values must be non-empty {target}: {bad}"})
+            raise ValidationError({"field_map": f"{self.dest_type} field_map values must be non-empty {target_description}: {bad}"})
 
         # Salesforce field names are case-insensitive.
         values = [value.lower() if self.dest_type == "salesforce" else value for value in self.field_map.values()]

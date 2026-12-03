@@ -241,6 +241,14 @@ class TestToVendorLead:
         fields = to_vendor_lead({"company": "Acme"}, {"company": "Company"}, {"Company": "[not provided]", "LeadSource": "Web"}, {})
         assert fields == {"Company": "Acme", "LeadSource": "Web"}
 
+    def test_mapped_values_win_over_static_fields_spelled_differently(self):
+        fields = to_vendor_lead({"company": "Acme"}, {"company": "company"}, {"Company": "[not provided]"}, {})
+        assert fields == {"company": "Acme"}
+
+    def test_static_fallback_stays_when_the_mapped_value_is_blank(self):
+        fields = to_vendor_lead({"company": ""}, {"company": "company"}, {"Company": "[not provided]"}, {})
+        assert fields == {"Company": "[not provided]"}
+
     def test_multi_select_lists_become_semicolon_separated(self):
         assert to_vendor_lead({"interests": ["a", "b"]}, {"interests": "Interests__c"}, None, {}) == {"Interests__c": "a;b"}
 

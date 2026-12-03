@@ -179,6 +179,8 @@ def to_vendor_lead(data, field_map, static_fields, fields):
         value = data.get(form_field)
         if value in (None, ""):
             continue
+        # Salesforce field names are case-insensitive, so drop a static fallback spelled differently.
+        lead = {name: static for name, static in lead.items() if name.lower() != vendor_field.lower()}
         lead[vendor_field] = _is_checked(value) if types.get(vendor_field.lower()) == "boolean" else to_vendor_value(value)
     return lead
 

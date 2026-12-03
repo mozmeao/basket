@@ -495,7 +495,7 @@ class TestDeliverToSalesforce:
         [
             sf.SalesforceRetryableError("down"),
             requests.ConnectionError("no route"),
-            requests.ReadTimeout("slow"),
+            requests.ConnectTimeout("never sent"),
         ],
     )
     def test_transient_errors_mark_failed_and_reraise_for_a_retry(self, salesforce_submission, salesforce_destination, mock_salesforce, exception):
@@ -509,6 +509,27 @@ class TestDeliverToSalesforce:
         assert delivery.error == str(exception)
         salesforce_submission.refresh_from_db()
         assert salesforce_submission.status == "failed"
+
+    def test_a_timeout_on_the_create_is_recorded_without_retrying(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        # Salesforce may have saved the Lead, so an automatic retry could log it twice.
+        mock_salesforce.side_effect = requests.ReadTimeout("slow")
+
+        with patch.object(intake_tasks, "sentry_capture") as sentry_capture:
+            deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)  # must not raise
+
+        sentry_capture.assert_called_once()
+        delivery = FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination)
+        assert delivery.status == "failed"
+        assert "check Salesforce before resending" in delivery.error
+
+    def test_a_timeout_describing_fields_is_retried(self, salesforce_submission, salesforce_destination, mock_salesforce):
+        # Nothing was created yet, so a retry is safe.
+        with patch.object(intake_tasks, "describe_lead_fields", side_effect=requests.ReadTimeout("slow")):
+            with pytest.raises(requests.ReadTimeout):
+                deliver_to_salesforce(salesforce_submission.id, salesforce_destination.id)
+
+        mock_salesforce.assert_not_called()
+        assert FormDelivery.objects.get(submission=salesforce_submission, destination=salesforce_destination).status == "failed"
 
     def test_error_text_is_truncated(self, salesforce_submission, salesforce_destination, mock_salesforce):
         mock_salesforce.side_effect = sf.SalesforceRetryableError("x" * 5000)
