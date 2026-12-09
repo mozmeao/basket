@@ -40,7 +40,7 @@ dependencies = [
     "sentry-sdk==2.77.0",
     "user-agents==2.2.0",
     "whitenoise==6.12.0",
-    "google-auth==2.63.1",
+    "google-auth==2.63.2",
     "google-cloud-storage==3.17.2",
     "pandas==3.1.2",
     "pyarrow==26.0.1",
