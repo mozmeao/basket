@@ -15,6 +15,12 @@ updates:
   - dependency-name: urllib3
     versions:
     - ">= 0"
+  # One weekly PR for minor and patch bumps; majors still get their own
+  groups:
+    minor-and-patch:
+      update-types:
+      - minor
+      - patch
   # Matches `exclude-newer` in `pyproject.toml`, so Dependabot never proposes a version uv refuses to lock
   cooldown:
     default-days: 7
