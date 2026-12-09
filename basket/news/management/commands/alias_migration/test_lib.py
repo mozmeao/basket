@@ -1,6 +1,10 @@
 from collections import namedtuple
 from unittest.mock import Mock
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from ..process_braze_aliases_migrator import Command
 from .lib import (
     build_alias_operations_from_dataframe,
     build_alias_operations_from_dataframe_row,
@@ -143,6 +147,29 @@ class TestBuildAliasOperationsFromDataframe:
 
         assert result == expected
         assert len(result) == 4
+
+
+class TestBuildAliasOperationsFromParquet:
+    def test_null_and_empty_fxa_id_are_skipped(self):
+        """Test real Parquet nulls, which pandas 3 reads as NaN rather than None"""
+        table = pa.table(
+            {
+                "email_id": ["ext_1", "ext_2", "ext_3"],
+                "basket_token": ["basket_1", "basket_2", "basket_3"],
+                "fxa_id": ["fxa_1", None, ""],
+            }
+        )
+        blob = Mock()
+        blob.download_to_filename.side_effect = lambda path: pq.write_table(table, path)
+
+        result = [op for df in Command().read_parquet_blob(blob, chunk_size=10, batch_size=10) for op in build_alias_operations_from_dataframe(df)]
+
+        assert result == [
+            {"external_id": "ext_1", "alias_label": "basket_token", "alias_name": "basket_1"},
+            {"external_id": "ext_1", "alias_label": "fxa_id", "alias_name": "fxa_1"},
+            {"external_id": "ext_2", "alias_label": "basket_token", "alias_name": "basket_2"},
+            {"external_id": "ext_3", "alias_label": "basket_token", "alias_name": "basket_3"},
+        ]
 
 
 class TestCreateBatchedChunks:

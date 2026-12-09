@@ -14,7 +14,7 @@ def build_alias_operations_from_dataframe(dataframe):
 def build_alias_operations_from_dataframe_row(row):
     external_id = row.email_id
     basket_token = row.basket_token
-    fxa_id = getattr(row, "fxa_id", "")
+    fxa_id = getattr(row, "fxa_id", None)
 
     alias_operations = [
         {
@@ -24,7 +24,8 @@ def build_alias_operations_from_dataframe_row(row):
         }
     ]
 
-    if fxa_id:
+    # pandas 3 reads null Parquet strings as NaN, which is truthy
+    if isinstance(fxa_id, str) and fxa_id:
         alias_operations.append(
             {
                 "external_id": external_id,
