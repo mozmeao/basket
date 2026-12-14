@@ -16,7 +16,7 @@ from corsheaders.defaults import default_headers
 from everett.manager import ChoiceOf, ConfigManager, ConfigurationMissingError, ListOf
 from sentry_processor import DesensitizationProcessor
 from sentry_sdk.integrations.django import DjangoIntegration
-from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger
+from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger_for_events
 from sentry_sdk.integrations.redis import RedisIntegration
 from sentry_sdk.integrations.rq import RqIntegration
 
@@ -507,7 +507,7 @@ LOGGING = {
 # but we need not take any action because it's already HTTP 400-ed.
 # Note that we ignore at the Sentry client level
 
-ignore_logger("django.security.DisallowedHost")
+ignore_logger_for_events("django.security.DisallowedHost")
 
 PROD_DETAILS_CACHE_NAME = "product_details"
 PROD_DETAILS_CACHE_TIMEOUT = None
