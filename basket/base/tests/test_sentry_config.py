@@ -53,6 +53,12 @@ def test_error_logs_become_events_and_nothing_goes_to_sentry_logs(sentry_items):
     assert not [item for item in sentry_items if item.type == "log"]
 
 
+def test_disallowed_host_logs_send_no_event(sentry_items):
+    logging.getLogger("django.security.DisallowedHost").error("Invalid HTTP_HOST header")
+
+    assert _events(sentry_items) == []
+
+
 def test_exception_locals_are_filtered_by_sensitive_key(sentry_items):
     def fail():
         email = "user@example.com"  # noqa: F841
