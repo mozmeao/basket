@@ -13,5 +13,10 @@ def retryable_job(arg1, **kwargs):
 
 
 @rq_task
+def failing_email_job(email, **kwargs):
+    raise ValueError("An exception to send to Sentry.")
+
+
+@rq_task
 def empty_job(arg1, **kwargs):
     pass

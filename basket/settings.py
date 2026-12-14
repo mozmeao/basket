@@ -1,3 +1,4 @@
+import logging
 import os
 import platform
 import re
@@ -15,7 +16,7 @@ from corsheaders.defaults import default_headers
 from everett.manager import ChoiceOf, ConfigManager, ConfigurationMissingError, ListOf
 from sentry_processor import DesensitizationProcessor
 from sentry_sdk.integrations.django import DjangoIntegration
-from sentry_sdk.integrations.logging import ignore_logger
+from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger
 from sentry_sdk.integrations.redis import RedisIntegration
 from sentry_sdk.integrations.rq import RqIntegration
 
@@ -284,11 +285,13 @@ K8S_POD_NAME = config("K8S_POD_NAME", default="")
 
 # Data scrubbing before Sentry
 # https://github.com/laiyongtao/sentry-processor
+# Keep these lowercase: sentry_processor lowercases the field name but not these terms.
 SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
     "amo_id",
+    "api-key",
     "company",
     "country",
-    "countryCode",
+    "countrycode",
     "custom_id",
     "email",
     "first_name",
@@ -311,11 +314,12 @@ SENSITIVE_FIELDS_TO_MASK_ENTIRELY = [
     "uid",
     "user",
     "x-forwarded-for",
+    "x-real-ip",
 ]
 
 SENSITIVE_FIELDS_TO_MASK_PARTIALLY = []
 
-# Masked by exact key in request bodies only: the list above matches substrings, which would also hide message_id and RQ job descriptions.
+# Masked by exact key in request bodies only: the list above matches substrings, which would also hide message_id.
 SENSITIVE_REQUEST_FIELDS = {"description", "message"}
 
 # Request bodies on these paths are masked whole, apart from form_id.
@@ -346,10 +350,17 @@ def _scrub_event(event, mask):
         else:
             request["data"] = _mask_request_fields(request["data"], mask)
 
+    rq_job = (event.get("extra") or {}).get("rq-job")
+    if isinstance(rq_job, dict):
+        rq_job.pop("description", None)
+
     values = (event.get("exception") or {}).get("values") or []
     frames = [frame for value in values for frame in (value.get("stacktrace") or {}).get("frames") or []]
     if any((frame.get("module") or "").startswith(SENTRY_FRAME_VARS_DROPPED_FOR) for frame in frames):
         for frame in frames:
+            frame.pop("vars", None)
+    for frame in frames:
+        if (frame.get("module") or "").startswith("rq."):
             frame.pop("vars", None)
     return event
 
@@ -377,14 +388,33 @@ def before_send(event, hint):
     return _scrub_event(event, processor.MASK)
 
 
+_SENTRY_DENYLIST = {"mode": "denylist", "terms": SENSITIVE_FIELDS_TO_MASK_ENTIRELY}
+
+SENTRY_INIT_OPTIONS = {
+    "release": config("GIT_SHA", default=""),
+    "server_name": ".".join(x for x in [K8S_NAMESPACE, CLUSTER_NAME, HOSTNAME] if x),
+    "integrations": [
+        DjangoIntegration(signals_spans=False),
+        RedisIntegration(),
+        RqIntegration(),
+        LoggingIntegration(level=None, event_level=logging.ERROR),
+    ],
+    "data_collection": {
+        "user_info": False,
+        "cookies": {"mode": "off"},
+        "http_headers": {"request": _SENTRY_DENYLIST},
+        "http_bodies": ["incoming_request"],
+        "url_query_params": _SENTRY_DENYLIST,
+        "database_query_data": False,
+        "queues": False,
+        "stack_frame_variables": {"mode": "denylist", "terms": [*SENSITIVE_FIELDS_TO_MASK_ENTIRELY, "request"]},
+    },
+    "attach_stacktrace": False,
+    "before_send": before_send,
+}
+
 if not UNITTEST:
-    sentry_sdk.init(
-        dsn=config("SENTRY_DSN", default=""),
-        release=config("GIT_SHA", default=""),
-        server_name=".".join(x for x in [K8S_NAMESPACE, CLUSTER_NAME, HOSTNAME] if x),
-        integrations=[DjangoIntegration(signals_spans=False), RedisIntegration(), RqIntegration()],
-        before_send=before_send,
-    )
+    sentry_sdk.init(dsn=config("SENTRY_DSN", default=""), **SENTRY_INIT_OPTIONS)
 
 _processor = DesensitizationProcessor(
     with_default_keys=True,

@@ -38,9 +38,10 @@ def test_pre_sentry_sanitisation__before_send_setup():
 
     assert SENSITIVE_FIELDS_TO_MASK_ENTIRELY == [
         "amo_id",
+        "api-key",
         "company",
         "country",
-        "countryCode",
+        "countrycode",
         "custom_id",
         "email",
         "first_name",
@@ -63,9 +64,15 @@ def test_pre_sentry_sanitisation__before_send_setup():
         "uid",
         "user",
         "x-forwarded-for",
+        "x-real-ip",
     ]
 
     assert SENSITIVE_FIELDS_TO_MASK_PARTIALLY == []
+
+
+def test_sensitive_fields_are_lowercase():
+    # sentry_processor lowercases the field name but not the term, so a mixed-case term never matches.
+    assert [field for field in SENSITIVE_FIELDS_TO_MASK_ENTIRELY if field != field.lower()] == []
 
 
 example_unsanitised_data = {
@@ -82,6 +89,8 @@ example_unsanitised_data = {
     "remote_addr": "These items are on our blocklist and should be removed entirely",
     "remoteaddresschain": "These items are on our blocklist and should be removed entirely",
     "x-forwarded-for": "These items are on our blocklist and should be removed entirely",
+    "x-real-ip": "These items are on our blocklist and should be removed entirely",
+    "api-key": "These items are on our blocklist and should be removed entirely",
     "email": "These items are on our blocklist and should be removed entirely",
     "custom_id": "These items are on our blocklist and should be removed entirely",
     "payee_id": "These items are on our blocklist and should be removed entirely",
@@ -117,6 +126,8 @@ expected_sanitised_data = {
     "remote_addr": "********",
     "remoteaddresschain": "********",
     "x-forwarded-for": "********",
+    "x-real-ip": "********",
+    "api-key": "********",
     "email": "********",
     "custom_id": "********",
     "payee_id": "********",
@@ -218,7 +229,13 @@ def test_pre_sentry_sanitisation__message_and_description_are_masked_by_exact_ke
     output = before_send(_event("basket.news.tasks", {"message": "free text", "Description": "free text", "message_id": "m1"}), None)
 
     assert output["request"]["data"] == {"message": "********", "Description": "********", "message_id": "m1"}
-    assert output["extra"]["rq-job"]["description"] == "basket.news.tasks.fxa_login(...)"
+
+
+def test_pre_sentry_sanitisation__rq_job_description_is_dropped():
+    # RQ defaults the description to the call string, which can hold an email.
+    output = before_send(_event("basket.news.tasks"), None)
+
+    assert "description" not in output["extra"]["rq-job"]
 
 
 @pytest.mark.parametrize(
