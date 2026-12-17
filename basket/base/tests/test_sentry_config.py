@@ -39,6 +39,15 @@ def _events(items):
     return [item.get_event() for item in items if item.type == "event"]
 
 
+def _without_source(event):
+    # Source lines around the raise hold the test's own literals, not captured data.
+    for value in (event.get("exception") or {}).get("values") or []:
+        for frame in (value.get("stacktrace") or {}).get("frames") or []:
+            for key in ("pre_context", "context_line", "post_context"):
+                frame.pop(key, None)
+    return event
+
+
 def test_error_logs_become_events_and_nothing_goes_to_sentry_logs(sentry_items):
     log = logging.getLogger("basket.tests.sentry_config")
     log.setLevel(logging.INFO)
@@ -110,6 +119,58 @@ def test_failed_rq_job_sends_no_job_args_or_call_string(sentry_items):
 
 
 @pytest.mark.django_db
+@override_settings(RQ_IS_ASYNC=True)
+def test_failed_rq_job_masks_email_in_kwarg_under_any_name(sentry_items):
+    queue = get_queue()
+    queue.empty()
+    failing_email_job.delay("x", to="user@example.com")
+
+    get_worker().work(burst=True)
+
+    events = _events(sentry_items)
+    queue.empty()
+    assert events
+    assert "user@example.com" not in json.dumps(events)
+
+
+def test_email_in_renamed_local_is_masked(sentry_items):
+    def fail():
+        recipient = "user@example.com"  # noqa: F841
+        raise ValueError("boom")
+
+    try:
+        fail()
+    except ValueError:
+        sentry_sdk.capture_exception()
+
+    (event,) = _events(sentry_items)
+    frame_vars = event["exception"]["values"][0]["stacktrace"]["frames"][-1]["vars"]
+    assert "recipient" in frame_vars
+    assert "user@example.com" not in json.dumps(_without_source(event))
+
+
+def test_email_in_exception_message_is_masked(sentry_items):
+    try:
+        raise ValueError("bad address user@example.com")
+    except ValueError:
+        sentry_sdk.capture_exception()
+
+    (event,) = _events(sentry_items)
+    assert event["exception"]["values"][0]["value"].startswith("bad address ")
+    assert "user@example.com" not in json.dumps(_without_source(event))
+
+
+def test_email_in_breadcrumb_is_masked(sentry_items):
+    sentry_sdk.add_breadcrumb(message="sent to user@example.com", data={"to": "user@example.com"})
+
+    sentry_sdk.capture_message("hello")
+
+    (event,) = _events(sentry_items)
+    assert "sent to " in json.dumps(event["breadcrumbs"])
+    assert "user@example.com" not in json.dumps(event)
+
+
+@pytest.mark.django_db
 def test_failed_request_sends_no_credentials_or_ip(sentry_items, monkeypatch):
     def boom(request, email):
         raise RuntimeError("boom")
@@ -136,10 +197,6 @@ def test_failed_request_sends_no_credentials_or_ip(sentry_items, monkeypatch):
     assert statuses == ["500 Internal Server Error"]
     (event,) = _events(sentry_items)
     assert event["request"]["headers"]
-    for frame in event["exception"]["values"][0]["stacktrace"]["frames"]:
-        # Source lines around boom() include this test's own literals, not request data.
-        for key in ("pre_context", "context_line", "post_context"):
-            frame.pop(key, None)
-    dumped = json.dumps(event)
+    dumped = json.dumps(_without_source(event))
     for secret in ("user@example.com", "QUERY-SECRET", "BEARER-SECRET", "HEADER-SECRET", "203.0.113.9", "COOKIE-SECRET"):
         assert secret not in dumped

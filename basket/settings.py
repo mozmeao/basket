@@ -329,6 +329,20 @@ SENTRY_BODY_MASKED_FOR = ("/api/v1/intake/",)
 SENTRY_FRAME_VARS_DROPPED_FOR = ("basket.contact.",)
 
 
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+
+def _mask_emails(value, mask):
+    # By value, for text that key-based masking can't see: exception messages, renamed locals, breadcrumbs.
+    if isinstance(value, str):
+        return _EMAIL_RE.sub(mask, value)
+    if isinstance(value, dict):
+        return {key: _mask_emails(item, mask) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_emails(item, mask) for item in value]
+    return value
+
+
 def _mask_request_fields(value, mask):
     # Recursive, since intake requests nest the form fields under "data".
     if isinstance(value, dict):
@@ -362,6 +376,15 @@ def _scrub_event(event, mask):
     for frame in frames:
         if (frame.get("module") or "").startswith("rq."):
             frame.pop("vars", None)
+        elif "vars" in frame:
+            frame["vars"] = _mask_emails(frame["vars"], mask)
+    for value in values:
+        if "value" in value:
+            value["value"] = _mask_emails(value["value"], mask)
+
+    breadcrumbs = event.get("breadcrumbs")
+    if isinstance(breadcrumbs, dict) and "values" in breadcrumbs:
+        breadcrumbs["values"] = _mask_emails(breadcrumbs["values"], mask)
     return event
 
 
@@ -421,7 +444,6 @@ _processor = DesensitizationProcessor(
     sensitive_keys=SENSITIVE_FIELDS_TO_MASK_ENTIRELY,
 )
 
-_rx = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 _keys = "|".join(re.escape(k) for k in SENSITIVE_FIELDS_TO_MASK_ENTIRELY)
 _kv = re.compile(
     rf"""(['"](?:{_keys})['"]\s*:\s*)(?:'[^']*'|"[^"]*"|[^,}}\]]+)""",
@@ -436,7 +458,7 @@ def scrub_function(record):
         else:
             record.args = tuple(_processor.filter_extra(a) for a in record.args)
     message = _kv.sub(lambda m: m.group(1) + f"'{_processor.MASK}'", record.getMessage())
-    record.msg = _rx.sub(_processor.MASK, message)
+    record.msg = _EMAIL_RE.sub(_processor.MASK, message)
     record.args = None
     return True
 
