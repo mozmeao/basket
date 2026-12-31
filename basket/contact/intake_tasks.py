@@ -3,6 +3,7 @@ import json
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Max
+from django.utils import timezone
 
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
@@ -107,7 +108,9 @@ def _build_row(data: dict, field_map: dict, headers: list) -> list:
             index = headers.index(header)
         except ValueError:
             raise ValueError(f"header {header!r} not found in the destination's sheet header row -- check field_map") from None
-        positions[index] = data.get(field, "")
+        value = data.get(field, "")
+        # Multichoice fields are lists, which Sheets rejects as a cell value.
+        positions[index] = ", ".join(str(item) for item in value) if isinstance(value, list) else value
 
     width = max(positions) + 1
     return [positions.get(i, "") for i in range(width)]
@@ -128,9 +131,10 @@ def _record_outcome(delivery: FormDelivery, status: str, error="", **fields) -> 
         # Some exceptions (e.g. ConnectionRefusedError()) have no message; the type still helps an admin.
         message = str(error) or (type(error).__name__ if isinstance(error, BaseException) else "")
         delivery.error = message[:_ERROR_MAX_LENGTH]
+        delivery.updated_at = timezone.now()
         for name, value in fields.items():
             setattr(delivery, name, value)
-        delivery.save(update_fields=["status", "error", *fields])
+        delivery.save(update_fields=["status", "error", "updated_at", *fields])
         statuses = set(submission.deliveries.values_list("status", flat=True))
         if "failed" in statuses:
             submission.status = "failed"

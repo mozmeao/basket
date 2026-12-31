@@ -5,6 +5,8 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import models
+from django.db.models.functions import Now
+from django.utils import timezone
 
 DEST_TYPES = [("gsheet", "Google Sheet"), ("salesforce", "Salesforce (Lead and Task)"), ("email", "Email (SES)")]
 
@@ -29,11 +31,17 @@ def parse_rate(rate):
     if not match:
         return None
     count, multiplier, unit = match.groups()
-    return int(count), int(multiplier or 1) * _RATE_UNIT_SECONDS[unit]
+    window = int(multiplier or 1) * _RATE_UNIT_SECONDS[unit]
+    # "5/0h" would be a zero-length window.
+    return (int(count), window) if window else None
 
 
 def _origin_of(url):
-    parts = urlsplit(url)
+    """scheme://host[:port] of a URL, or None if it can't be parsed (e.g. "https://[")."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
     return f"{parts.scheme}://{parts.netloc}"
 
 
@@ -181,7 +189,10 @@ class FormRoute(models.Model):
         if not isinstance(origins, list):
             return "Must be a JSON list of origins."
         for origin in origins:
-            parts = urlsplit(origin) if isinstance(origin, str) else None
+            try:
+                parts = urlsplit(origin) if isinstance(origin, str) else None
+            except ValueError:
+                parts = None
             # An origin is exactly scheme://host[:port]: no path, query, trailing slash or upper case.
             if not parts or parts.scheme not in schemes or not parts.netloc or origin != _origin_of(origin) or origin != origin.lower():
                 return f"{origin!r} is not an origin: use {' or '.join(f'{scheme}://' for scheme in schemes)}host with no path, in lower case."
@@ -194,6 +205,10 @@ class FormRoute(models.Model):
         unknown = set(config) - ATTACHMENT_KEYS
         if unknown:
             return f"Unknown keys: {', '.join(sorted(unknown))}"
+        # Leave a key out to get its default; an explicit null would reach the endpoint as None.
+        nulls = sorted(key for key, value in config.items() if value is None)
+        if nulls:
+            return f"Leave out keys rather than setting them to null: {', '.join(nulls)}"
         if not isinstance(config.get("enabled", False), bool) or not isinstance(config.get("required", False), bool):
             return "enabled and required must be true or false."
         if not config.get("enabled"):
@@ -276,12 +291,14 @@ class FormDestination(models.Model):
         "(reply_to_field optional; attachments is attach, link to the admin, or omit, default attach)",
     )
     field_map = models.JSONField(
+        blank=True,
+        default=dict,
         help_text='gsheet: {"email": "Business Email", "first_name": "First Name"} -- CMS field to the '
         "sheet's own header text (row 1), matched at delivery time -- not a fixed column letter, so "
         "reordering columns or adding new ones later doesn't misalign already-delivered rows. "
         'salesforce: {"email": "Email", "last_name": "LastName"} -- CMS field to the Salesforce Lead API field name; '
         "LastName and Company must be mapped or set in static_fields (a static value is the fallback when the mapped field is blank). "
-        'email: {"url": "Website URL", "details": "Details"} -- CMS field to the label shown in the email, in this order.'
+        'email: {"url": "Website URL", "details": "Details"} -- CMS field to the label shown in the email, in this order.',
     )
     active = models.BooleanField(default=True)
     next_row = models.PositiveIntegerField(
@@ -302,6 +319,11 @@ class FormDestination(models.Model):
             missing = [key for key in ("sheet_id", "tab") if not isinstance(self.config.get(key), str) or not self.config[key].strip()]
             if missing:
                 raise ValidationError({"config": f"gsheet config needs non-empty values for: {', '.join(missing)}"})
+
+        # field_map may be blank for email (list every field). A blank gsheet map would write empty rows; Salesforce's
+        # required-field check below catches its own.
+        if self.dest_type == "gsheet" and self.field_map == {}:
+            raise ValidationError({"field_map": "gsheet needs at least one mapped field."})
 
         if self.dest_type == "gsheet" and self.field_map:
             self._clean_field_map()
@@ -447,6 +469,9 @@ class FormDelivery(models.Model):
         max_length=64, blank=True, default="", db_default="", help_text="salesforce: id of the Lead created for this submission."
     )
     error = models.TextField(blank=True, default="", db_default="", help_text="Reason for the last failed attempt; cleared once delivered.")
+    # When the status last changed. A failed delivery is only final once RQ's retry window has passed since then;
+    # see purge_intake_submissions.
+    updated_at = models.DateTimeField(default=timezone.now, db_default=Now())
 
     class Meta:
         unique_together = ("submission", "destination")

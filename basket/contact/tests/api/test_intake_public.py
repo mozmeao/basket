@@ -314,6 +314,20 @@ class TestProtocol:
         assert response.json()["error"] == "method_not_allowed"
         assert response["Allow"] == "POST, OPTIONS"
 
+    @pytest.mark.parametrize("content_type", ["application/json", "text/plain"])
+    def test_other_content_types_rejected(self, client, route, content_type):
+        response = client.post(_url(), data='{"url": "https://example.com/"}', content_type=content_type, HTTP_ORIGIN=ORIGIN, **JSON)
+        assert response.status_code == 415
+        assert response.json()["error"] == "unsupported_media_type"
+        assert not FormSubmission.objects.exists()
+
+    def test_urlencoded(self, client, route, delay):
+        from urllib.parse import urlencode
+
+        body = urlencode({**VALID, "category": "logo"})
+        response = client.post(_url(), data=body, content_type="application/x-www-form-urlencoded", HTTP_ORIGIN=ORIGIN, **JSON)
+        assert response.status_code == 200
+
     def test_csrf_not_required(self, route, delay):
         response = _post(Client(enforce_csrf_checks=True), **JSON)
         assert response.status_code == 200
@@ -324,3 +338,36 @@ class TestProtocol:
         response = _post(client, **JSON)
         assert response.status_code == 503
         assert response.json()["error"] == "temporarily_unavailable"
+
+
+@pytest.mark.django_db
+class TestQuotaReservation:
+    def test_failed_storage_gives_the_daily_slot_back(self, client, route, delay, mocker):
+        route.daily_cap = 1
+        route.save()
+        mocker.patch("basket.contact.views.sentry_sdk.capture_exception")
+        mocker.patch("basket.contact.views.create_submission", side_effect=DatabaseError("gone"))
+        assert _post(client, **JSON).status_code == 503
+
+        mocker.stopall()
+        mocker.patch("basket.contact.intake_tasks.deliver_to_gsheet.delay")
+        assert _post(client, **JSON).status_code == 200
+
+    def test_reservation_is_checked_after_validation(self, client, route, delay):
+        # Another request took the last slot between this one's early check and its reservation.
+        route.daily_cap = 1
+        route.save()
+        key = f"intake:public:daily:{route.form_id}:{timezone.now():%Y-%m-%d}"
+        from basket.contact.views import validate_fields as original_validate
+
+        def validate_then_race(*args, **kwargs):
+            cache.set(key, 1)
+            return original_validate(*args, **kwargs)
+
+        from unittest.mock import patch
+
+        with patch("basket.contact.views.validate_fields", side_effect=validate_then_race):
+            response = _post(client, **JSON)
+        assert response.status_code == 429
+        assert cache.get(key) == 1  # its own increment was undone
+        assert not FormSubmission.objects.exists()

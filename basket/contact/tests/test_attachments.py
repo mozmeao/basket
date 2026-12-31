@@ -152,6 +152,37 @@ class TestUploads:
         assert fake_gcs == {}
         assert not FormSubmission.objects.exists()
 
+    def test_queueing_failure_after_commit_keeps_files(self, route, fake_gcs, mocker):
+        # The submission is committed by then, so its attachments must stay.
+        mocker.patch("basket.contact.intake.enqueue_deliveries", side_effect=DatabaseError("gone"))
+        mocker.patch("basket.contact.intake.sentry_capture")
+        response = _post([("a.png", PNG)])
+        assert response.status_code == 200
+        assert FormAttachment.objects.get().object_name in fake_gcs
+
+    def test_form_fields_have_their_own_budget(self, route, fake_gcs, settings):
+        # The attachment allowance in the body limit is for files, not for oversized form fields.
+        settings.INTAKE_PUBLIC_MAX_BODY_BYTES = 1000
+        route.fields = [{"name": "details", "type": "text", "max_length": 5000}]
+        route.save()
+        response = _post(details="x" * 1200)
+        assert response.status_code == 413
+        assert response.json()["limit"] == 1000
+
+    def test_urlencoded_gets_no_attachment_allowance(self, route, fake_gcs, settings):
+        from urllib.parse import urlencode
+
+        settings.INTAKE_PUBLIC_MAX_BODY_BYTES = 1000
+        body = urlencode({"details": "x" * 1200})
+        response = Client().post(
+            reverse("intake.public", args=["trademark-misuse-report"]),
+            data=body,
+            content_type="application/x-www-form-urlencoded",
+            HTTP_ORIGIN=ORIGIN,
+            HTTP_ACCEPT="application/json",
+        )
+        assert response.status_code == 413
+
     def test_database_failure_removes_stored_files(self, route, fake_gcs, mocker):
         mocker.patch("basket.contact.views.create_submission", side_effect=DatabaseError("gone"))
         mocker.patch("basket.contact.views.sentry_sdk.capture_exception")
@@ -185,6 +216,9 @@ class TestAttachmentSettingsValidation:
             {"field": "bad name"},
             {"required": "yes"},
             {"unexpected": True},
+            {"max_total_bytes": None},
+            {"allowed_types": None},
+            {"field": None},
         ],
     )
     def test_invalid(self, route, overrides):

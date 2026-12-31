@@ -5,7 +5,9 @@ import unicodedata
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.core.mail import BadHeaderError, EmailMessage
+from django.core.mail import BadHeaderError, EmailMessage, get_connection
+from django.core.mail.backends.smtp import EmailBackend as SMTPBackend
+from django.core.mail.message import sanitize_address
 from django.core.validators import validate_email
 from django.urls import reverse
 
@@ -16,6 +18,33 @@ from basket.contact import attachments as attachment_storage
 
 class EmailConfigError(Exception):
     """A problem with configuration rather than the mail server, so retrying won't help."""
+
+
+class StrictSMTPBackend(SMTPBackend):
+    """Django's SMTP backend, except that a partial recipient refusal raises instead of passing silently.
+
+    smtplib's sendmail() only raises when every recipient is refused; otherwise it returns the refused ones, which
+    Django's backend drops. Same EMAIL_* settings as the default backend.
+    """
+
+    def _send(self, email_message):
+        if not email_message.recipients():
+            return False
+        encoding = email_message.encoding or settings.DEFAULT_CHARSET
+        from_email = sanitize_address(email_message.from_email, encoding)
+        recipients = [sanitize_address(address, encoding) for address in email_message.recipients()]
+        refused = self.connection.sendmail(from_email, recipients, email_message.message().as_bytes(linesep="\r\n"))
+        if refused:
+            # The others did get it, so a retry duplicates their copy; better than one recipient silently missing it.
+            raise smtplib.SMTPRecipientsRefused(refused)
+        return True
+
+
+def get_intake_connection():
+    """The strict SMTP backend when the default backend is SMTP (production); otherwise the default (console, locmem)."""
+    if settings.EMAIL_BACKEND == "django.core.mail.backends.smtp.EmailBackend":
+        return get_connection("basket.contact.backends.intake_email.StrictSMTPBackend")
+    return get_connection()
 
 
 def _one_line(value):
@@ -89,6 +118,7 @@ def build_message(submission, destination):
     # Short reference in the subject so replies and searches find the submission; the full ID is in the body.
     reference = str(submission.request_id)[:8] if submission.request_id else f"#{submission.pk}"
     message = EmailMessage(
+        connection=get_intake_connection(),
         subject=f"{_one_line(config['subject'])} [{reference}]",
         body=build_body(submission, destination),
         from_email=settings.INTAKE_EMAIL_FROM,

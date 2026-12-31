@@ -251,3 +251,37 @@ class TestEmailAttachments:
         mocker.patch("basket.contact.attachments.download", side_effect=ServiceUnavailable("down"))
         with pytest.raises(ServiceUnavailable):
             deliver_to_email(submission.id, destination.id)
+
+
+class TestStrictSMTPBackend:
+    def _backend(self, refused):
+        from unittest.mock import MagicMock
+
+        from basket.contact.backends.intake_email import StrictSMTPBackend
+
+        backend = StrictSMTPBackend()
+        backend.connection = MagicMock()
+        backend.connection.sendmail.return_value = refused
+        return backend
+
+    def _message(self):
+        from django.core.mail import EmailMessage
+
+        return EmailMessage("S", "B", "forms@basket.mozilla.org", ["a@mozilla.com", "b@mozilla.com"])
+
+    def test_partial_refusal_raises(self):
+        with pytest.raises(smtplib.SMTPRecipientsRefused) as exc:
+            self._backend({"b@mozilla.com": (450, b"busy")})._send(self._message())
+        assert set(exc.value.recipients) == {"b@mozilla.com"}
+        assert not is_permanent_error(exc.value)  # 4xx: retried
+
+    def test_all_accepted(self):
+        assert self._backend({})._send(self._message()) is True
+
+    def test_used_only_when_the_default_backend_is_smtp(self, settings):
+        from basket.contact.backends.intake_email import StrictSMTPBackend, get_intake_connection
+
+        settings.EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+        assert isinstance(get_intake_connection(), StrictSMTPBackend)
+        settings.EMAIL_BACKEND = "django.core.mail.backends.locmem.EmailBackend"
+        assert not isinstance(get_intake_connection(), StrictSMTPBackend)

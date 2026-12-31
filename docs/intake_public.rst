@@ -92,6 +92,9 @@ translations.
    * - ``file_type_not_allowed``
      - 415
      - ``attachment`` (1-based position). The type is checked by content, not by the filename.
+   * - ``unsupported_media_type``
+     - 415
+     - The body isn't ``multipart/form-data`` or ``application/x-www-form-urlencoded``.
    * - ``rate_limited``
      - 429
      - A ``Retry-After`` header, in seconds.
@@ -126,8 +129,9 @@ Daily cap
     ``INTAKE_PUBLIC_DAILY_CAP`` when blank.
 
 Size limits
-    ``INTAKE_PUBLIC_MAX_BODY_BYTES`` for the form fields, plus the route's attachment
-    total. Uploads are stopped as soon as a file or count limit is crossed.
+    ``INTAKE_PUBLIC_MAX_BODY_BYTES`` for the form fields. Multipart bodies on routes
+    with attachments also get the route's attachment total. Uploads are stopped as soon
+    as a file or count limit is crossed.
 
 Route configuration
 ===================
@@ -203,7 +207,8 @@ Add a destination of type ``email`` to the route:
       download link) or ``omit`` (a note that files are in the admin).
 ``field_map``
     Submission field to the label shown in the email, in order, e.g.
-    ``{"url": "Website URL", "details": "Details"}``.
+    ``{"url": "Website URL", "details": "Details"}``. ``{}`` lists every submitted field
+    under its own name.
 
 Messages are plain text, sent through Django's email backend (the SES SMTP endpoint in
 production) from ``INTAKE_EMAIL_FROM``. The subject ends with the first 8 characters of
@@ -225,8 +230,9 @@ Retention
 =========
 
 ``./manage.py purge_intake_submissions`` deletes stored submissions older than their
-route's ``retention_days``, once every delivery has finished (delivered or failed). It
-also deletes their attachments. Submissions past retention that still have queued
+route's ``retention_days``, once every delivery has finished. A delivery has finished
+when it was delivered, or when it failed and RQ's whole retry window (about 7 days by
+default) has passed since its last status change. It also deletes their attachments. Submissions past retention that still have queued
 deliveries are kept and reported to Sentry. ``--dry-run`` shows what would be deleted.
 Run it daily.
 

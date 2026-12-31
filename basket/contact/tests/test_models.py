@@ -277,7 +277,15 @@ class TestFormRoutePublicValidation:
 
     @pytest.mark.parametrize(
         "origin",
-        ["http://www.mozilla.org", "https://www.mozilla.org/", "https://www.mozilla.org/path", "https://WWW.mozilla.org", "www.mozilla.org", 7],
+        [
+            "http://www.mozilla.org",
+            "https://www.mozilla.org/",
+            "https://www.mozilla.org/path",
+            "https://WWW.mozilla.org",
+            "www.mozilla.org",
+            7,
+            "https://[",
+        ],
     )
     def test_allowed_origins_must_be_exact_https_origins(self, origin):
         assert "allowed_origins" in self._errors(allowed_origins=[origin])
@@ -316,7 +324,7 @@ class TestFormRoutePublicValidation:
     def test_field_schema_problems(self, fields):
         assert "fields" in self._errors(fields=fields, honeypot_field="office_fax")
 
-    @pytest.mark.parametrize("rate", ["5", "5/x", "five/h", "61/h", "2/m"])
+    @pytest.mark.parametrize("rate", ["5", "5/x", "five/h", "61/h", "2/m", "5/0h"])
     def test_rate_limit_format_and_ceiling(self, rate, settings):
         settings.INTAKE_PUBLIC_MAX_RATE_LIMIT = "60/h"
         assert "rate_limit" in self._errors(rate_limit=rate)
@@ -340,3 +348,18 @@ class TestFormRoutePublicValidation:
         assert (route.effective_rate_limit, route.effective_daily_cap) == ("7/h", 77)
         route.rate_limit, route.daily_cap = "1/h", 1
         assert (route.effective_rate_limit, route.effective_daily_cap) == ("1/h", 1)
+
+    def test_malformed_redirect_url_is_a_validation_error(self):
+        assert "redirect_success" in self._errors(redirect_success="https://[")
+
+
+@pytest.mark.django_db
+class TestFieldMapBlanks:
+    def test_email_may_list_every_field(self, route, settings):
+        settings.INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS = ["mozilla.com"]
+        FormDestination(route=route, dest_type="email", label="E", config={"to": ["a@mozilla.com"], "subject": "S"}, field_map={}).full_clean()
+
+    def test_gsheet_needs_a_mapping(self, route):
+        with pytest.raises(ValidationError) as exc:
+            FormDestination(route=route, dest_type="gsheet", label="S", config=GSHEET_CONFIG, field_map={}).full_clean()
+        assert "field_map" in exc.value.message_dict

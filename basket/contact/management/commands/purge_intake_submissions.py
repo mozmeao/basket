@@ -1,6 +1,8 @@
 from datetime import timedelta
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.db.models import Q
 from django.utils import timezone
 
 import sentry_sdk
@@ -10,6 +12,16 @@ from basket.contact import attachments
 from basket.contact.models import FormAttachment, FormRoute, FormSubmission
 
 BATCH_SIZE = 500
+
+
+def retry_window():
+    """Longest time RQ can keep retrying a delivery after its first failure (see basket.base.rq), plus a day's slack.
+
+    Delivery tasks record a temporary error as failed and then raise for RQ to retry, so a failed delivery is only
+    final once this long has passed since it last changed.
+    """
+    delays = (min(settings.RQ_MAX_RETRY_DELAY, 120 * 2**attempt) for attempt in range(settings.RQ_MAX_RETRIES))
+    return timedelta(seconds=sum(delays)) + timedelta(days=1)
 
 
 class Command(BaseCommand):
@@ -23,12 +35,15 @@ class Command(BaseCommand):
 
     def handle(self, *args, dry_run=False, **options):
         now = timezone.now()
+        retrying_since = now - retry_window()
         total_deleted = total_stuck = 0
         for route in FormRoute.objects.order_by("form_id"):
             expired = FormSubmission.objects.filter(route=route, received_at__lt=now - timedelta(days=route.retention_days))
-            # A delivery still queued may yet be sent or retried, so its submission has to stay.
+            # Queued deliveries may yet be sent, and recently failed ones may still be retried by RQ.
+            in_flight = Q(deliveries__status="queued") | Q(deliveries__status="failed", deliveries__updated_at__gte=retrying_since)
+            purgeable = expired.exclude(pk__in=expired.filter(in_flight).values("pk"))
+            # Only queued ones are unusual this long after submission; retries past retention are expected.
             stuck = expired.filter(deliveries__status="queued").distinct()
-            purgeable = expired.exclude(pk__in=stuck.values("pk"))
 
             stuck_count = stuck.count()
             deleted = purgeable.count() if dry_run else self._delete(purgeable)

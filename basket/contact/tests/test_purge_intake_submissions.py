@@ -24,7 +24,10 @@ def _submission(route, destination, age_days, *delivery_statuses):
     # received_at is auto_now_add, so backdate it with update().
     FormSubmission.objects.filter(pk=submission.pk).update(received_at=timezone.now() - timedelta(days=age_days))
     for status in delivery_statuses:
-        FormDelivery.objects.create(submission=submission, destination=destination, status=status)
+        # Last changed when the submission arrived, so long past any retry window.
+        FormDelivery.objects.create(
+            submission=submission, destination=destination, status=status, updated_at=timezone.now() - timedelta(days=age_days)
+        )
         # unique_together allows one delivery per destination, so later statuses need their own destination.
         destination = FormDestination.objects.create(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={})
     return submission
@@ -118,3 +121,25 @@ class TestPurgeIntakeSubmissions:
 
         assert FormSubmission.objects.filter(pk=kept.pk).exists()
         assert not FormSubmission.objects.filter(pk=purged.pk).exists()
+
+    def test_keeps_failed_deliveries_rq_may_still_retry(self, route, destination, mocker):
+        capture = mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_message")
+        retrying = _submission(route, destination, 31, "failed")
+        FormDelivery.objects.filter(submission=retrying).update(updated_at=timezone.now() - timedelta(hours=1))
+
+        _purge()
+
+        assert FormSubmission.objects.filter(pk=retrying.pk).exists()
+        capture.assert_not_called()  # retries past retention are expected, not stuck
+
+    def test_failed_delivery_is_final_after_the_retry_window(self, route, destination, settings):
+        from basket.contact.management.commands.purge_intake_submissions import retry_window
+
+        settings.RQ_MAX_RETRIES, settings.RQ_MAX_RETRY_DELAY = 12, 34 * 60 * 60
+        # 120s doubling, capped at 34h: 120 * (2**10 - 1) + 2 * 34h, plus a day's slack.
+        assert retry_window() == timedelta(seconds=120 * 1023 + 2 * 34 * 60 * 60, days=1)
+
+        failed = _submission(route, destination, 31, "failed")
+        FormDelivery.objects.filter(submission=failed).update(updated_at=timezone.now() - retry_window() - timedelta(minutes=1))
+        _purge()
+        assert not FormSubmission.objects.filter(pk=failed.pk).exists()

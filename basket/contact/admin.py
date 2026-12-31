@@ -1,5 +1,6 @@
 from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied
+from django.db.models.functions import Now
 from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.urls import path, reverse
@@ -163,13 +164,13 @@ class FormSubmissionAdmin(admin.ModelAdmin):
         for delivery in failed:
             task = DELIVERY_TASKS.get(delivery.destination.dest_type)
             # Claim the row first so a double click can't enqueue it twice.
-            if task is None or not FormDelivery.objects.filter(pk=delivery.pk, status="failed").update(status="queued"):
+            if task is None or not FormDelivery.objects.filter(pk=delivery.pk, status="failed").update(status="queued", updated_at=Now()):
                 continue
             try:
                 task.delay(delivery.submission_id, delivery.destination_id)
             except Exception as exc:
                 # Back to failed so it can be resent, unless a job got to it in the meantime.
-                FormDelivery.objects.filter(pk=delivery.pk, status="queued").update(status="failed")
+                FormDelivery.objects.filter(pk=delivery.pk, status="queued").update(status="failed", updated_at=Now())
                 self.message_user(request, f"Could not queue {delivery.destination.label} for resend: {exc}", messages.ERROR)
                 not_queued += 1
                 continue

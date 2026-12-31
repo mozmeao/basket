@@ -24,6 +24,7 @@ ERRORS = {
     "file_too_large": (413, "An attachment is too large."),
     "too_many_files": (413, "Too many attachments."),
     "file_type_not_allowed": (415, "An attachment is not an allowed file type."),
+    "unsupported_media_type": (415, "Send the form as multipart/form-data or application/x-www-form-urlencoded."),
     "rate_limited": (429, "Too many submissions. Please try again later."),
     "temporarily_unavailable": (503, "The form is temporarily unavailable. Please try again later."),
 }

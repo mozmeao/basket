@@ -81,7 +81,15 @@ def _preflight():
     return response
 
 
+MULTIPART = "multipart/form-data"
+URLENCODED = "application/x-www-form-urlencoded"
+DAILY_CAP_TTL_SECONDS = 2 * 24 * 60 * 60
+
+
 def _submit(request, route, request_id):
+    # Django leaves request.POST empty for anything else, which would store a blank submission.
+    if request.content_type not in (MULTIPART, URLENCODED):
+        raise IntakeError("unsupported_media_type", detail=f"content type {request.content_type[:100]!r}")
     _check_body_size(request, route)
 
     ip_limit = {"group": f"basket.intake.public.{route.form_id}.ip", "key": "ip", "rate": route.effective_rate_limit}
@@ -107,6 +115,10 @@ def _submit(request, route, request_id):
     if handler.error:
         code, extra = handler.error
         raise IntakeError(code, detail="upload limit", extra=extra)
+    # The attachment allowance in the body limit is for files only, so the form fields get their own budget.
+    field_bytes = sum(len(key.encode()) + len(value.encode()) for key, values in post.lists() for value in values)
+    if field_bytes > settings.INTAKE_PUBLIC_MAX_BODY_BYTES:
+        raise IntakeError("payload_too_large", detail=f"{field_bytes} bytes of fields", extra={"limit": settings.INTAKE_PUBLIC_MAX_BODY_BYTES})
 
     # Only accepted (and honeypot) submissions count toward the per-IP limit, so a visitor fixing a typo isn't locked out.
     if route.honeypot_field and post.get(route.honeypot_field, "").strip():
@@ -123,20 +135,41 @@ def _submit(request, route, request_id):
         raise IntakeError("invalid_fields", detail=", ".join(sorted({error["code"] for error in errors})), extra={"fields": errors})
     checked = _check_files(uploaded, uploads) if uploaded else []
 
-    get_usage(request, increment=True, **ip_limit)
-    cache.add(cap_key, 0, timeout=2 * 24 * 60 * 60)
-    cache.incr(cap_key)
+    # The checks above were reads; reserve the slots with atomic increments now, so concurrent requests can't
+    # all slip under the limits.
+    cache.add(cap_key, 0, timeout=DAILY_CAP_TTL_SECONDS)
+    if cache.incr(cap_key) > route.effective_daily_cap:
+        _release(cap_key)
+        metrics.incr("contact.intake.public.daily_cap_reached", tags=[f"form:{route.form_id}"])
+        raise IntakeError("rate_limited", detail="daily cap", retry_after=_seconds_until_utc_midnight())
+    usage = get_usage(request, increment=True, **ip_limit)
+    if usage["should_limit"]:
+        _release(cap_key)
+        raise IntakeError("rate_limited", detail="per-IP limit", retry_after=max(1, usage["time_left"]))
 
     source_url = _source_url(request)
     payload = {"form_id": route.form_id, "data": data, "source_url": source_url}
-    stored = _store_files(route, request_id, checked)
     try:
-        create_submission(route, payload, source_url=source_url, request_id=request_id, attachments=stored)
+        stored = _store_files(route, request_id, checked)
+        try:
+            create_submission(route, payload, source_url=source_url, request_id=request_id, attachments=stored)
+        except Exception:
+            # create_submission never raises once the submission is stored, so these files aren't referenced.
+            _delete_files(stored)
+            raise
     except Exception:
-        _delete_files(stored)
+        # Give the daily slot back; the per-IP slot stays used, as django-ratelimit has no public way to return it.
+        _release(cap_key)
         raise
     metrics.incr("contact.intake.public.accepted", tags=[f"form:{route.form_id}"])
     return success_response(request, route, request_id)
+
+
+def _release(cap_key):
+    try:
+        cache.decr(cap_key)
+    except ValueError:  # the key expired in the meantime
+        pass
 
 
 def _check_files(uploaded, uploads):
@@ -186,8 +219,9 @@ def _delete_files(stored):
 
 def _check_body_size(request, route):
     uploads = route.attachment_settings
-    # Room for the form fields and multipart overhead on top of any files.
-    limit = settings.INTAKE_PUBLIC_MAX_BODY_BYTES + (uploads["max_total_bytes"] if uploads else 0)
+    # Room for the form fields and multipart overhead on top of any files; only multipart bodies can carry files.
+    allowance = uploads["max_total_bytes"] if uploads and request.content_type == MULTIPART else 0
+    limit = settings.INTAKE_PUBLIC_MAX_BODY_BYTES + allowance
     try:
         length = int(request.META.get("CONTENT_LENGTH") or 0)
     except ValueError:

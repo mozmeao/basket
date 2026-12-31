@@ -37,6 +37,10 @@ class TestBuildRow:
         )
         assert row == ["", "Jane", "a@b.com"]
 
+    def test_lists_become_one_cell(self):
+        # Public multichoice fields are stored as lists, which Sheets rejects as a cell value.
+        assert _build_row({"category": ["logo", "domain"]}, {"category": "Category"}, ["Category"]) == ["logo, domain"]
+
     def test_header_not_found_raises(self):
         with pytest.raises(ValueError, match="not found"):
             _build_row({"email": "a@b.com"}, {"email": "Business Email"}, ["Email"])
