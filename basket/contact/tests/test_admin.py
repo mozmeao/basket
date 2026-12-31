@@ -337,3 +337,12 @@ class TestResendFailedDeliveriesAction:
 
 def test_test_delivery_action_needs_change_permission():
     assert FormRouteAdmin.test_delivery.allowed_permissions == ["change"]
+
+
+@pytest.mark.django_db
+def test_route_change_page_renders_public_intake_fieldset(admin_client, route):
+    response = admin_client.get(f"/admin/contact/formroute/{route.pk}/change/")
+    assert response.status_code == 200
+    content = response.content.decode()
+    assert "Public intake" in content
+    assert 'name="allowed_origins"' in content

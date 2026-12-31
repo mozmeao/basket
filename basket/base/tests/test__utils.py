@@ -252,6 +252,18 @@ def test_pre_sentry_sanitisation__intake_bodies_are_masked_whole_apart_from_form
     assert output["request"]["data"] == expected
 
 
+def test_pre_sentry_sanitisation__public_intake_form_posts_are_masked_whole():
+    # Sentry records multipart and urlencoded posts as a dict of form fields, with no form_id in the body.
+    # form_id is an ordinary visitor-supplied field here (the real one is in the URL), so it goes too.
+    body = {"form_id": "a@b.test", "email": "a@b.test", "details": "private details", "url": "https://x.test/"}
+    event = _event("basket.news.tasks", body)
+    event["request"]["url"] = "https://basket.mozilla.org/api/v1/intake/public/trademark-misuse-report/"
+
+    output = before_send(event, None)
+
+    assert output["request"]["data"] == "********"
+
+
 def test_pre_sentry_sanitisation__nested_request_fields_are_masked_elsewhere():
     # Regression: a top-level check missed form fields nested under "data".
     body = {"form_id": "enterprise-contact", "data": {"message": "private text", "message_id": "m1"}, "items": [{"description": "x"}]}

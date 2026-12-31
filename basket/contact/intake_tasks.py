@@ -3,6 +3,7 @@ import json
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Max
+from django.utils import timezone
 
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.service_account import Credentials
@@ -10,6 +11,7 @@ from google.oauth2.service_account import Credentials
 from basket.base.decorators import rq_task
 from basket.base.rq import sentry_capture
 
+from .backends.intake_email import build_message, is_permanent_error
 from .backends.salesforce import (
     SalesforceError,
     create_lead_with_task,
@@ -106,7 +108,9 @@ def _build_row(data: dict, field_map: dict, headers: list) -> list:
             index = headers.index(header)
         except ValueError:
             raise ValueError(f"header {header!r} not found in the destination's sheet header row -- check field_map") from None
-        positions[index] = data.get(field, "")
+        value = data.get(field, "")
+        # Multichoice fields are lists, which Sheets rejects as a cell value.
+        positions[index] = ", ".join(str(item) for item in value) if isinstance(value, list) else value
 
     width = max(positions) + 1
     return [positions.get(i, "") for i in range(width)]
@@ -120,14 +124,19 @@ def _write_row(session: AuthorizedSession, sheet_id: str, tab: str, row_number: 
 
 
 def _record_outcome(delivery: FormDelivery, status: str, error="", **fields) -> None:
-    # Locked so concurrent destination tasks can't race on the rollup.
+    # Locked so concurrent destination tasks can't race on the rollup. Lock order is always the delivery, then its
+    # submission, as in the Salesforce and email tasks and in purge_intake_submissions, so they can't deadlock.
     with transaction.atomic():
+        FormDelivery.objects.select_for_update().filter(pk=delivery.pk).exists()
         submission = FormSubmission.objects.select_for_update().get(pk=delivery.submission_id)
         delivery.status = status
-        delivery.error = str(error)[:_ERROR_MAX_LENGTH]
+        # Some exceptions (e.g. ConnectionRefusedError()) have no message; the type still helps an admin.
+        message = str(error) or (type(error).__name__ if isinstance(error, BaseException) else "")
+        delivery.error = message[:_ERROR_MAX_LENGTH]
+        delivery.updated_at = timezone.now()
         for name, value in fields.items():
             setattr(delivery, name, value)
-        delivery.save(update_fields=["status", "error", *fields])
+        delivery.save(update_fields=["status", "error", "updated_at", *fields])
         statuses = set(submission.deliveries.values_list("status", flat=True))
         if "failed" in statuses:
             submission.status = "failed"
@@ -214,4 +223,33 @@ def deliver_to_salesforce(submission_id, destination_id):
         raise retry
 
 
-DELIVERY_TASKS = {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce}
+@rq_task
+def deliver_to_email(submission_id, destination_id):
+    submission = FormSubmission.objects.select_related("route").get(pk=submission_id)
+    destination = FormDestination.objects.get(pk=destination_id)
+    FormDelivery.objects.get_or_create(submission=submission, destination=destination)
+
+    retry = None
+    # Locked through the send so an RQ retry and an admin resend can't both send it.
+    with transaction.atomic():
+        delivery = FormDelivery.objects.select_for_update().get(submission=submission, destination=destination)
+        if delivery.status == "delivered":
+            return
+
+        try:
+            build_message(submission, destination).send()
+        except Exception as exc:
+            _record_outcome(delivery, "failed", error=exc)
+            if is_permanent_error(exc):
+                sentry_capture(exc, "failed")
+            else:
+                retry = exc
+        else:
+            _record_outcome(delivery, "delivered")
+
+    # Raised after commit so the failed status isn't rolled back.
+    if retry is not None:
+        raise retry
+
+
+DELIVERY_TASKS = {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce, "email": deliver_to_email}

@@ -229,10 +229,15 @@ BRAZE_MESSAGE_ID_MAP = {
 
 CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_HEADERS = (*default_headers, "x-api-key")
-CORS_URLS_REGEX = r"^/(api/|news/|subscribe)"
+# The public intake endpoint sets its own CORS headers, for each route's allowed origins only.
+CORS_URLS_REGEX = r"^/(api/(?!v1/intake/public/)|news/|subscribe)"
 
 # view rate limiting
 RATELIMIT_VIEW = "basket.news.views.ratelimited"
+# How many X-Forwarded-For entries, counted from the right, our own infrastructure appends after the
+# client IP (1 behind the Google load balancer). 0 means use REMOTE_ADDR. See basket.base.utils.get_client_ip.
+TRUSTED_PROXY_COUNT = config("TRUSTED_PROXY_COUNT", parser=int, default="0")
+RATELIMIT_IP_META_KEY = "basket.base.utils.get_client_ip"
 EMAIL_SUBSCRIBE_RATE_LIMIT = config("EMAIL_SUBSCRIBE_RATE_LIMIT", default="4/5m")
 # Inbound `/users/assign/` webhook: per-identifier rate limit.
 ASSIGN_RATE_LIMIT = config("ASSIGN_RATE_LIMIT", default="4/5m")
@@ -242,6 +247,30 @@ CONTACT_ENTERPRISE_RATE_LIMIT = config("CONTACT_ENTERPRISE_RATE_LIMIT", default=
 INTAKE_SIGNATURE_TOLERANCE_SECONDS = config("INTAKE_SIGNATURE_TOLERANCE_SECONDS", parser=int, default="300")
 # Per-partner (X-Api-Key), not per-IP -- this is authenticated server-to-server traffic.
 INTAKE_RATE_LIMIT = config("INTAKE_RATE_LIMIT", default="60/m")
+# Upper bound for FormRoute.retention_days; purge_intake_submissions deletes stored submissions after that.
+INTAKE_MAX_RETENTION_DAYS = config("INTAKE_MAX_RETENTION_DAYS", parser=int, default="365")
+# Public (browser) intake: per-route settings fall back to these defaults and are capped by the maximums.
+INTAKE_PUBLIC_RATE_LIMIT = config("INTAKE_PUBLIC_RATE_LIMIT", default="10/h")
+INTAKE_PUBLIC_MAX_RATE_LIMIT = config("INTAKE_PUBLIC_MAX_RATE_LIMIT", default="60/h")
+INTAKE_PUBLIC_DAILY_CAP = config("INTAKE_PUBLIC_DAILY_CAP", parser=int, default="500")
+INTAKE_PUBLIC_MAX_DAILY_CAP = config("INTAKE_PUBLIC_MAX_DAILY_CAP", parser=int, default="10000")
+# Request body limit for routes without attachments.
+INTAKE_PUBLIC_MAX_BODY_BYTES = config("INTAKE_PUBLIC_MAX_BODY_BYTES", parser=int, default=str(64 * 1024))
+# Default and ceiling for a field's max_length in a route's schema.
+INTAKE_PUBLIC_MAX_FIELD_LENGTH = config("INTAKE_PUBLIC_MAX_FIELD_LENGTH", parser=int, default="10000")
+# Email destination: sent through the default email backend (EMAIL_HOST etc., the SES SMTP endpoint in production).
+# The sender must be verified in SES. Recipients are limited to these domains, matching the SES IAM policy.
+INTAKE_EMAIL_FROM = config("INTAKE_EMAIL_FROM", default="")
+INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS = config("INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS", parser=ListOf(str), default="mozilla.com")
+# Attachments on public intake: a private GCS bucket, and ceilings for each route's own limits.
+INTAKE_ATTACHMENTS_BUCKET = config("INTAKE_ATTACHMENTS_BUCKET", default="")
+INTAKE_ATTACHMENT_MAX_FILES = config("INTAKE_ATTACHMENT_MAX_FILES", parser=int, default="4")
+INTAKE_ATTACHMENT_MAX_FILE_BYTES = config("INTAKE_ATTACHMENT_MAX_FILE_BYTES", parser=int, default=str(5 * 1024 * 1024))
+INTAKE_ATTACHMENT_MAX_TOTAL_BYTES = config("INTAKE_ATTACHMENT_MAX_TOTAL_BYTES", parser=int, default=str(10 * 1024 * 1024))
+# Base URL for admin links in intake emails (the admin may be served from a different host than the API).
+INTAKE_ADMIN_BASE_URL = config("INTAKE_ADMIN_BASE_URL", default=SITE_URL)
+# Honour each route's dev_origins (e.g. http://localhost:8000). Keep off in production.
+INTAKE_ALLOW_DEV_ORIGINS = config("INTAKE_ALLOW_DEV_ORIGINS", parser=bool, default="false")
 ENTERPRISE_CONTACT_SINK = config("ENTERPRISE_CONTACT_SINK", default="google_sheets")
 GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID = config("GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID", default="")
 GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON = config("GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON", default="")
@@ -324,6 +353,8 @@ SENSITIVE_REQUEST_FIELDS = {"description", "message"}
 
 # Request bodies on these paths are masked whole, apart from form_id.
 SENTRY_BODY_MASKED_FOR = ("/api/v1/intake/",)
+# Public intake takes the form ID from the URL, so a form_id in the body is just visitor data: mask all of it.
+SENTRY_BODY_MASKED_WHOLLY_FOR = ("/api/v1/intake/public/",)
 
 # Locals here hold submitted form data and Salesforce credentials, which key-based masking can't catch.
 SENTRY_FRAME_VARS_DROPPED_FOR = ("basket.contact.",)
@@ -357,7 +388,10 @@ def _scrub_event(event, mask):
         return None
     request = event.get("request")
     if isinstance(request, dict) and "data" in request:
-        if urlparse(request.get("url") or "").path.startswith(SENTRY_BODY_MASKED_FOR):
+        path = urlparse(request.get("url") or "").path
+        if path.startswith(SENTRY_BODY_MASKED_WHOLLY_FOR):
+            request["data"] = mask
+        elif path.startswith(SENTRY_BODY_MASKED_FOR):
             # Intake data takes any key a CMS form sends, so no field list can cover it; keep only form_id.
             body = request["data"]
             request["data"] = {"form_id": body.get("form_id"), "data": mask} if isinstance(body, dict) else mask

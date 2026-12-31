@@ -20,3 +20,4 @@ Contents
 
    install
    newsletter_api
+   intake_public

@@ -5,7 +5,7 @@ import pytest
 
 from basket.contact import intake_tasks
 from basket.contact.backends import salesforce as sf
-from basket.contact.intake_tasks import DELIVERY_TASKS, _build_row, _claim_row, deliver_to_gsheet, deliver_to_salesforce
+from basket.contact.intake_tasks import DELIVERY_TASKS, _build_row, _claim_row, deliver_to_email, deliver_to_gsheet, deliver_to_salesforce
 from basket.contact.models import FormDelivery, FormDestination, FormRoute, FormSubmission
 
 
@@ -36,6 +36,10 @@ class TestBuildRow:
             ["Extra", "First Name", "Email"],
         )
         assert row == ["", "Jane", "a@b.com"]
+
+    def test_lists_become_one_cell(self):
+        # Public multichoice fields are stored as lists, which Sheets rejects as a cell value.
+        assert _build_row({"category": ["logo", "domain"]}, {"category": "Category"}, ["Category"]) == ["logo, domain"]
 
     def test_header_not_found_raises(self):
         with pytest.raises(ValueError, match="not found"):
@@ -380,7 +384,7 @@ class TestDeliverToGsheet:
 
 class TestDeliveryTasks:
     def test_every_dest_type_maps_to_its_task(self):
-        assert DELIVERY_TASKS == {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce}
+        assert DELIVERY_TASKS == {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce, "email": deliver_to_email}
 
 
 @pytest.fixture
