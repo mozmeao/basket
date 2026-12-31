@@ -124,8 +124,10 @@ def _write_row(session: AuthorizedSession, sheet_id: str, tab: str, row_number: 
 
 
 def _record_outcome(delivery: FormDelivery, status: str, error="", **fields) -> None:
-    # Locked so concurrent destination tasks can't race on the rollup.
+    # Locked so concurrent destination tasks can't race on the rollup. Lock order is always the delivery, then its
+    # submission, as in the Salesforce and email tasks and in purge_intake_submissions, so they can't deadlock.
     with transaction.atomic():
+        FormDelivery.objects.select_for_update().filter(pk=delivery.pk).exists()
         submission = FormSubmission.objects.select_for_update().get(pk=delivery.submission_id)
         delivery.status = status
         # Some exceptions (e.g. ConnectionRefusedError()) have no message; the type still helps an admin.

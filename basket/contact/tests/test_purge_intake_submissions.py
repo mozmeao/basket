@@ -108,19 +108,22 @@ class TestPurgeIntakeSubmissions:
         assert not FormAttachment.objects.exists()
         assert not FormSubmission.objects.exists()
 
-    def test_keeps_submission_when_its_files_cannot_be_deleted(self, route, destination, fake_gcs, mocker):
-        mocker.patch("basket.contact.attachments.delete", side_effect=ConnectionError("gcs down"))
-        mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_exception")
-        kept = _submission(route, destination, 31, "delivered")
+    def test_files_are_deleted_after_the_rows(self, route, destination, fake_gcs, mocker):
+        # A failed file delete leaves an orphaned private object for the bucket's lifecycle rule; the rows still go.
+        capture = mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_exception")
+        submission = _submission(route, destination, 31, "delivered")
         FormAttachment.objects.create(
-            submission=kept, position=1, object_name="clean/a", file_type="png", content_type="image/png", size=1, sha256="0" * 64
+            submission=submission, position=1, object_name="clean/a", file_type="png", content_type="image/png", size=1, sha256="0" * 64
         )
-        purged = _submission(route, destination, 31, "delivered")
+
+        def delete(name):
+            assert not FormSubmission.objects.filter(pk=submission.pk).exists(), "rows must be gone before files"
+            raise ConnectionError("gcs down")
+
+        mocker.patch("basket.contact.attachments.delete", side_effect=delete)
 
         assert "Deleted 1 submissions" in _purge()
-
-        assert FormSubmission.objects.filter(pk=kept.pk).exists()
-        assert not FormSubmission.objects.filter(pk=purged.pk).exists()
+        capture.assert_called_once()
 
     def test_keeps_failed_deliveries_rq_may_still_retry(self, route, destination, mocker):
         capture = mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_message")

@@ -232,7 +232,8 @@ Retention
 ``./manage.py purge_intake_submissions`` deletes stored submissions older than their
 route's ``retention_days``, once every delivery has finished. A delivery has finished
 when it was delivered, or when it failed and RQ's whole retry window (about 7 days by
-default) has passed since its last status change. It also deletes their attachments. Submissions past retention that still have queued
+default) has passed since its last status change. It also deletes their attachments,
+after the rows. A file that fails to delete is left for the bucket's lifecycle rule. Submissions past retention that still have queued
 deliveries are kept and reported to Sentry. ``--dry-run`` shows what would be deleted.
 Run it daily.
 

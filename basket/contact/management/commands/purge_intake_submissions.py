@@ -68,21 +68,22 @@ class Command(BaseCommand):
         ids = list(queryset.values_list("pk", flat=True))
         deleted = 0
         for start in range(0, len(ids), BATCH_SIZE):
+            candidates = ids[start : start + BATCH_SIZE]
             with transaction.atomic():
                 # Lock the deliveries, then check again: an admin resend or an RQ retry may have picked one up since
                 # the list was made. Both change deliveries under the same row locks, so they wait for this batch
-                # and then find nothing to resend.
-                candidates = ids[start : start + BATCH_SIZE]
-                list(FormDelivery.objects.select_for_update().filter(submission_id__in=candidates).values_list("pk", flat=True))
-                batch = set(queryset.filter(pk__in=candidates).values_list("pk", flat=True))
-                # Stored files go first; a submission whose files can't be deleted is kept, so the next run retries it.
-                for attachment in FormAttachment.objects.filter(submission_id__in=batch):
-                    try:
-                        attachments.delete(attachment.object_name)
-                    except Exception as exc:
-                        sentry_sdk.capture_exception(exc)
-                        batch.discard(attachment.submission_id)
+                # and then find nothing to resend. Deliveries before submissions, the order every task uses.
+                list(FormDelivery.objects.select_for_update().filter(submission_id__in=candidates).order_by("pk").values_list("pk", flat=True))
+                batch = list(queryset.filter(pk__in=candidates).values_list("pk", flat=True))
+                object_names = list(FormAttachment.objects.filter(submission_id__in=batch).values_list("object_name", flat=True))
                 # Deliveries and attachment rows cascade with their submission.
                 FormSubmission.objects.filter(pk__in=batch).delete()
             deleted += len(batch)
+            # Files only go once the rows are gone for good, so a rollback can't leave rows pointing at deleted files.
+            # A file that fails to delete is orphaned but private, and the bucket's lifecycle rule removes it.
+            for name in object_names:
+                try:
+                    attachments.delete(name)
+                except Exception as exc:
+                    sentry_sdk.capture_exception(exc)
         return deleted
