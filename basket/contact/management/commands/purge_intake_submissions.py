@@ -6,7 +6,8 @@ from django.utils import timezone
 import sentry_sdk
 
 from basket import metrics
-from basket.contact.models import FormRoute, FormSubmission
+from basket.contact import attachments
+from basket.contact.models import FormAttachment, FormRoute, FormSubmission
 
 BATCH_SIZE = 500
 
@@ -14,7 +15,7 @@ BATCH_SIZE = 500
 class Command(BaseCommand):
     help = (
         "Delete stored form intake submissions older than their route's retention_days, once every delivery has finished "
-        "(delivered or failed). Submissions still in flight past retention are reported, not deleted."
+        "(delivered or failed), along with their stored attachments. Submissions still in flight past retention are reported, not deleted."
     )
 
     def add_arguments(self, parser):
@@ -48,9 +49,18 @@ class Command(BaseCommand):
         self.stdout.write(f"{verb} {total_deleted} submissions; {total_stuck} past retention still in flight.")
 
     def _delete(self, queryset):
+        ids = list(queryset.values_list("pk", flat=True))
         deleted = 0
-        while ids := list(queryset.values_list("pk", flat=True)[:BATCH_SIZE]):
-            # Deliveries cascade with their submission.
-            FormSubmission.objects.filter(pk__in=ids).delete()
-            deleted += len(ids)
+        for start in range(0, len(ids), BATCH_SIZE):
+            batch = set(ids[start : start + BATCH_SIZE])
+            # Stored files go first; a submission whose files can't be deleted is kept, so the next run retries it.
+            for attachment in FormAttachment.objects.filter(submission_id__in=batch):
+                try:
+                    attachments.delete(attachment.object_name)
+                except Exception as exc:
+                    sentry_sdk.capture_exception(exc)
+                    batch.discard(attachment.submission_id)
+            # Deliveries and attachment rows cascade with their submission.
+            FormSubmission.objects.filter(pk__in=batch).delete()
+            deleted += len(batch)
         return deleted

@@ -1,10 +1,17 @@
 from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied
+from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404
+from django.urls import path, reverse
+from django.utils.html import format_html
 
 import requests
+from google.api_core.exceptions import NotFound
 
+from . import attachments
 from .backends.salesforce import SalesforceError, SalesforceRetryableError, sample_lead_values
 from .intake_tasks import DELIVERY_TASKS
-from .models import FormDelivery, FormDestination, FormRoute, FormSubmission
+from .models import FormAttachment, FormDelivery, FormDestination, FormRoute, FormSubmission
 
 
 class FormDestinationInline(admin.TabularInline):
@@ -35,6 +42,7 @@ class FormRouteAdmin(admin.ModelAdmin):
                     "redirect_error",
                     "rate_limit",
                     "daily_cap",
+                    "attachments",
                 ],
             },
         ),
@@ -100,13 +108,50 @@ class FormDeliveryInline(admin.TabularInline):
         return False
 
 
+class FormAttachmentInline(admin.TabularInline):
+    model = FormAttachment
+    fields = ["position", "file_type", "size", "sha256", "scan_status", "download"]
+    readonly_fields = fields
+    extra = 0
+    can_delete = False
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    @admin.display(description="File")
+    def download(self, obj):
+        url = reverse("admin:contact_formsubmission_attachment", args=[obj.submission_id, obj.position])
+        return format_html('<a href="{}">Download</a>', url)
+
+
 @admin.register(FormSubmission)
 class FormSubmissionAdmin(admin.ModelAdmin):
-    inlines = [FormDeliveryInline]
+    inlines = [FormDeliveryInline, FormAttachmentInline]
     list_display = ["route", "status", "received_at", "source_url"]
     list_filter = ["status", "route"]
-    readonly_fields = ["route", "payload", "source_url", "received_at", "status"]
+    readonly_fields = ["route", "payload", "source_url", "received_at", "status", "request_id"]
+    search_fields = ["request_id"]
     actions = ["resend_failed_deliveries"]
+
+    def get_urls(self):
+        view = self.admin_site.admin_view(self.attachment_view)
+        return [path("<int:submission_id>/attachment/<int:position>/", view, name="contact_formsubmission_attachment"), *super().get_urls()]
+
+    def attachment_view(self, request, submission_id, position):
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        attachment = get_object_or_404(FormAttachment, submission_id=submission_id, position=position)
+        try:
+            data = attachments.download(attachment.object_name)
+        except NotFound:
+            raise Http404("This attachment is no longer stored.") from None
+        response = HttpResponse(data, content_type=attachment.content_type)
+        # Always a download, never rendered in the admin's origin; the type was checked by content on upload.
+        filename = f"submission-{submission_id}-attachment-{position}.{attachments.extension_of(attachment.file_type)}"
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        response["X-Content-Type-Options"] = "nosniff"
+        response["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        return response
 
     @admin.action(
         description="Resend failed deliveries (if a failed delivery actually reached Salesforce, the resend can log the submission a second time)",

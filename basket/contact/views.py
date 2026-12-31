@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
-from django.core.exceptions import RequestDataTooBig, TooManyFieldsSent
+from django.core.exceptions import RequestDataTooBig, TooManyFieldsSent, TooManyFilesSent
 from django.db import DatabaseError
 from django.http import HttpResponse
 from django.http.multipartparser import MultiPartParserError
@@ -14,12 +14,15 @@ from django.views.decorators.csrf import csrf_exempt
 
 import sentry_sdk
 from django_ratelimit.core import get_usage
+from google.api_core.exceptions import GoogleAPIError
 from redis.exceptions import RedisError
 
 from basket import metrics
 
+from . import attachments
+from .attachments import LimitedUploadHandler
 from .intake import create_submission
-from .intake_public import UNKNOWN_FIELD, IntakeError, error_response, success_response, validate_fields
+from .intake_public import REQUIRED, IntakeError, error_response, success_response, validate_fields
 from .models import FormRoute
 
 log = logging.getLogger(__name__)
@@ -91,12 +94,19 @@ def _submit(request, route, request_id):
         metrics.incr("contact.intake.public.daily_cap_reached", tags=[f"form:{route.form_id}"])
         raise IntakeError("rate_limited", detail="daily cap", retry_after=_seconds_until_utc_midnight())
 
+    uploads = route.attachment_settings
+    handler = LimitedUploadHandler(request, **({key: uploads[key] for key in ("field", "max_files", "max_file_bytes")} if uploads else {}))
+    # Before request.POST is touched, so files are checked as they stream in.
+    request.upload_handlers = [handler]
     try:
         post, files = request.POST, request.FILES
-    except (RequestDataTooBig, TooManyFieldsSent) as exc:
+    except (RequestDataTooBig, TooManyFieldsSent, TooManyFilesSent) as exc:
         raise IntakeError("payload_too_large", detail=type(exc).__name__) from exc
     except MultiPartParserError as exc:
         raise IntakeError("invalid_fields", detail=f"unparseable body: {exc}", extra={"fields": []}) from exc
+    if handler.error:
+        code, extra = handler.error
+        raise IntakeError(code, detail="upload limit", extra=extra)
 
     # Only accepted (and honeypot) submissions count toward the per-IP limit, so a visitor fixing a typo isn't locked out.
     if route.honeypot_field and post.get(route.honeypot_field, "").strip():
@@ -106,23 +116,78 @@ def _submit(request, route, request_id):
 
     ignore = [route.honeypot_field] if route.honeypot_field else []
     data, errors = validate_fields(route.fields, post, ignore=ignore)
-    if files:
-        errors.append({"field": None, "code": UNKNOWN_FIELD})
+    uploaded = files.getlist(uploads["field"]) if uploads else []
+    if uploads and uploads["required"] and not uploaded:
+        errors.append({"field": uploads["field"], "code": REQUIRED})
     if errors:
         raise IntakeError("invalid_fields", detail=", ".join(sorted({error["code"] for error in errors})), extra={"fields": errors})
+    checked = _check_files(uploaded, uploads) if uploaded else []
 
     get_usage(request, increment=True, **ip_limit)
     cache.add(cap_key, 0, timeout=2 * 24 * 60 * 60)
     cache.incr(cap_key)
 
     source_url = _source_url(request)
-    create_submission(route, {"form_id": route.form_id, "data": data, "source_url": source_url}, source_url=source_url, request_id=request_id)
+    payload = {"form_id": route.form_id, "data": data, "source_url": source_url}
+    stored = _store_files(route, request_id, checked)
+    try:
+        create_submission(route, payload, source_url=source_url, request_id=request_id, attachments=stored)
+    except Exception:
+        _delete_files(stored)
+        raise
     metrics.incr("contact.intake.public.accepted", tags=[f"form:{route.form_id}"])
     return success_response(request, route, request_id)
 
 
+def _check_files(uploaded, uploads):
+    checked, total = [], 0
+    for position, upload in enumerate(uploaded, start=1):
+        data, file_type, sha256 = attachments.inspect(upload)
+        if file_type not in uploads["allowed_types"]:
+            raise IntakeError("file_type_not_allowed", detail=f"detected {file_type}", extra={"attachment": position})
+        total += len(data)
+        if total > uploads["max_total_bytes"]:
+            raise IntakeError("payload_too_large", detail="attachments total", extra={"limit": uploads["max_total_bytes"]})
+        checked.append({"position": position, "data": data, "file_type": file_type, "sha256": sha256})
+    return checked
+
+
+def _store_files(route, request_id, checked):
+    stored = []
+    try:
+        for item in checked:
+            name = attachments.object_name(route.form_id, request_id, uuid.uuid4())
+            content_type = attachments.content_type_of(item["file_type"])
+            attachments.upload(name, item["data"], content_type)
+            stored.append(
+                {
+                    "position": item["position"],
+                    "object_name": name,
+                    "file_type": item["file_type"],
+                    "content_type": content_type,
+                    "size": len(item["data"]),
+                    "sha256": item["sha256"],
+                }
+            )
+    except GoogleAPIError as exc:
+        _delete_files(stored)
+        sentry_sdk.capture_exception(exc)
+        raise IntakeError("temporarily_unavailable", detail=f"attachment upload: {type(exc).__name__}") from exc
+    return stored
+
+
+def _delete_files(stored):
+    for item in stored:
+        try:
+            attachments.delete(item["object_name"])
+        except Exception as exc:  # best effort; the bucket's lifecycle rule is the backstop
+            sentry_sdk.capture_exception(exc)
+
+
 def _check_body_size(request, route):
-    limit = settings.INTAKE_PUBLIC_MAX_BODY_BYTES
+    uploads = route.attachment_settings
+    # Room for the form fields and multipart overhead on top of any files.
+    limit = settings.INTAKE_PUBLIC_MAX_BODY_BYTES + (uploads["max_total_bytes"] if uploads else 0)
     try:
         length = int(request.META.get("CONTENT_LENGTH") or 0)
     except ValueError:

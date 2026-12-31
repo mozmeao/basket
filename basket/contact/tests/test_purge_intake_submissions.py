@@ -6,7 +6,7 @@ from django.utils import timezone
 
 import pytest
 
-from basket.contact.models import FormDelivery, FormDestination, FormRoute, FormSubmission
+from basket.contact.models import FormAttachment, FormDelivery, FormDestination, FormRoute, FormSubmission
 
 
 @pytest.fixture
@@ -91,3 +91,30 @@ class TestPurgeIntakeSubmissions:
             _submission(route, destination, 31)
         assert "Deleted 5 submissions" in _purge()
         assert not FormSubmission.objects.exists()
+
+    def test_deletes_stored_attachments(self, route, destination, fake_gcs):
+        submission = _submission(route, destination, 31, "delivered")
+        fake_gcs["clean/a"] = (b"x", "image/png")
+        FormAttachment.objects.create(
+            submission=submission, position=1, object_name="clean/a", file_type="png", content_type="image/png", size=1, sha256="0" * 64
+        )
+
+        _purge()
+
+        assert fake_gcs == {}
+        assert not FormAttachment.objects.exists()
+        assert not FormSubmission.objects.exists()
+
+    def test_keeps_submission_when_its_files_cannot_be_deleted(self, route, destination, fake_gcs, mocker):
+        mocker.patch("basket.contact.attachments.delete", side_effect=ConnectionError("gcs down"))
+        mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_exception")
+        kept = _submission(route, destination, 31, "delivered")
+        FormAttachment.objects.create(
+            submission=kept, position=1, object_name="clean/a", file_type="png", content_type="image/png", size=1, sha256="0" * 64
+        )
+        purged = _submission(route, destination, 31, "delivered")
+
+        assert "Deleted 1 submissions" in _purge()
+
+        assert FormSubmission.objects.filter(pk=kept.pk).exists()
+        assert not FormSubmission.objects.filter(pk=purged.pk).exists()

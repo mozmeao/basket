@@ -192,3 +192,62 @@ class TestDeliverToEmail:
 
     def test_is_permanent_error_for_mixed_recipient_codes(self):
         assert not is_permanent_error(smtplib.SMTPRecipientsRefused({"a@x": (550, b""), "b@x": (451, b"")}))
+
+
+@pytest.fixture
+def stored_attachment(submission, fake_gcs):
+    from basket.contact.models import FormAttachment
+
+    fake_gcs["clean/trademark-misuse-report/rid/aid"] = (b"\x89PNG\r\n\x1a\nimage", "image/png")
+    return FormAttachment.objects.create(
+        submission=submission,
+        position=1,
+        object_name="clean/trademark-misuse-report/rid/aid",
+        file_type="png",
+        content_type="image/png",
+        size=13,
+        sha256="0" * 64,
+    )
+
+
+@pytest.mark.django_db
+class TestEmailAttachments:
+    def test_attach_by_default(self, submission, destination, stored_attachment):
+        message = build_message(submission, destination)
+        assert message.attachments == [("attachment-1.png", b"\x89PNG\r\n\x1a\nimage", "image/png")]
+        assert "Attachments: 1, attached to this email." in message.body
+
+    def test_link_to_admin(self, submission, destination, stored_attachment, settings):
+        settings.INTAKE_ADMIN_BASE_URL = "https://basket-admin.example/"
+        destination.config = {**CONFIG, "attachments": "link"}
+        message = build_message(submission, destination)
+        assert message.attachments == []
+        assert f"1. png, 13 bytes: https://basket-admin.example/admin/contact/formsubmission/{submission.pk}/attachment/1/" in message.body
+
+    def test_omit(self, submission, destination, stored_attachment):
+        destination.config = {**CONFIG, "attachments": "omit"}
+        message = build_message(submission, destination)
+        assert message.attachments == []
+        assert "Attachments: 1, available in the Basket admin." in message.body
+
+    def test_attachment_mode_validated(self, route):
+        with pytest.raises(ValidationError):
+            FormDestination(route=route, dest_type="email", label="T", config={**CONFIG, "attachments": "zip"}, field_map={"url": "U"}).full_clean()
+
+    def test_sent_with_attachment(self, submission, destination, stored_attachment):
+        deliver_to_email(submission.id, destination.id)
+        assert mail.outbox[0].attachments[0][0] == "attachment-1.png"
+
+    def test_missing_object_is_permanent(self, submission, destination, stored_attachment, fake_gcs):
+        fake_gcs.clear()
+        with patch.object(intake_tasks, "sentry_capture") as sentry_capture:
+            deliver_to_email(submission.id, destination.id)
+        sentry_capture.assert_called_once()
+        assert FormDelivery.objects.get().status == "failed"
+
+    def test_storage_outage_is_retried(self, submission, destination, stored_attachment, mocker):
+        from google.api_core.exceptions import ServiceUnavailable
+
+        mocker.patch("basket.contact.attachments.download", side_effect=ServiceUnavailable("down"))
+        with pytest.raises(ServiceUnavailable):
+            deliver_to_email(submission.id, destination.id)

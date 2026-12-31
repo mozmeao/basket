@@ -13,6 +13,12 @@ STATUS = [("queued", "queued"), ("delivered", "delivered"), ("failed", "failed")
 # Field types the public endpoint can validate; see basket.contact.intake_public.validate_fields.
 FIELD_TYPES = ("text", "email", "url", "choice", "multichoice")
 FIELD_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# File types attachments can be, detected from content; see basket.contact.attachments.
+ATTACHMENT_TYPES = ("png", "jpeg", "gif", "webp", "pdf")
+ATTACHMENT_KEYS = {"enabled", "field", "required", "max_files", "max_file_bytes", "max_total_bytes", "allowed_types"}
+SCAN_STATUS = [("not_scanned", "not scanned")]
+# How an email destination handles attachments: attach the files, link to them in the admin, or just say they exist.
+EMAIL_ATTACHMENT_MODES = ("attach", "link", "omit")
 RATE_RE = re.compile(r"^(\d+)/(\d*)([smhd])$")
 _RATE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 60 * 60, "d": 24 * 60 * 60}
 
@@ -77,6 +83,13 @@ class FormRoute(models.Model):
     daily_cap = models.PositiveIntegerField(
         null=True, blank=True, help_text="Accepted public submissions per UTC day. Blank uses INTAKE_PUBLIC_DAILY_CAP."
     )
+    attachments = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text='File uploads on the public endpoint, e.g. {"enabled": true, "field": "attachment", "required": false, "max_files": 1, '
+        '"max_file_bytes": 5242880, "max_total_bytes": 5242880, "allowed_types": ["png", "jpeg", "gif", "webp"]}. '
+        "Types: " + ", ".join(ATTACHMENT_TYPES) + ", checked by content. {} means no uploads.",
+    )
 
     def __str__(self):  # pragma: no cover
         return f"{self.name} ({self.form_id})"
@@ -88,6 +101,23 @@ class FormRoute(models.Model):
     @property
     def effective_daily_cap(self):
         return self.daily_cap if self.daily_cap is not None else settings.INTAKE_PUBLIC_DAILY_CAP
+
+    @property
+    def attachment_settings(self):
+        """The route's attachment settings with defaults filled in, or None when uploads are off."""
+        config = self.attachments if isinstance(self.attachments, dict) else {}
+        if not config.get("enabled"):
+            return None
+        max_files = config.get("max_files", 1)
+        max_file_bytes = config.get("max_file_bytes", settings.INTAKE_ATTACHMENT_MAX_FILE_BYTES)
+        return {
+            "field": config.get("field", "attachment"),
+            "required": config.get("required", False),
+            "max_files": max_files,
+            "max_file_bytes": max_file_bytes,
+            "max_total_bytes": config.get("max_total_bytes", min(max_files * max_file_bytes, settings.INTAKE_ATTACHMENT_MAX_TOTAL_BYTES)),
+            "allowed_types": config.get("allowed_types", list(ATTACHMENT_TYPES)),
+        }
 
     def origins(self):
         """Origins the public endpoint accepts for this route right now."""
@@ -117,6 +147,10 @@ class FormRoute(models.Model):
             errors["fields"] = message
         elif self.public and not self.fields:
             errors["fields"] = "A public route needs a field schema."
+
+        message = self._clean_attachments()
+        if message:
+            errors["attachments"] = message
 
         # Redirects only ever go to the route's own origins, so the endpoint can't be used as an open redirect.
         if "allowed_origins" not in errors and "dev_origins" not in errors:
@@ -148,6 +182,44 @@ class FormRoute(models.Model):
             # An origin is exactly scheme://host[:port]: no path, query, trailing slash or upper case.
             if not parts or parts.scheme not in schemes or not parts.netloc or origin != _origin_of(origin) or origin != origin.lower():
                 return f"{origin!r} is not an origin: use {' or '.join(f'{scheme}://' for scheme in schemes)}host with no path, in lower case."
+        return None
+
+    def _clean_attachments(self):
+        config = self.attachments
+        if not isinstance(config, dict):
+            return "Must be a JSON object ({} for no uploads)."
+        unknown = set(config) - ATTACHMENT_KEYS
+        if unknown:
+            return f"Unknown keys: {', '.join(sorted(unknown))}"
+        if not isinstance(config.get("enabled", False), bool) or not isinstance(config.get("required", False), bool):
+            return "enabled and required must be true or false."
+        if not config.get("enabled"):
+            return None
+        if self.active and not settings.INTAKE_ATTACHMENTS_BUCKET:
+            return "Uploads need INTAKE_ATTACHMENTS_BUCKET set before the route can be active."
+
+        field = config.get("field", "attachment")
+        schema_names = {item.get("name") for item in self.fields if isinstance(item, dict)} if isinstance(self.fields, list) else set()
+        if not isinstance(field, str) or not FIELD_NAME_RE.match(field):
+            return "field must be a name of letters, digits, - and _ only."
+        if field in schema_names or field == self.honeypot_field:
+            return f"field {field!r} is already used by the field schema or honeypot."
+
+        limits = {
+            "max_files": settings.INTAKE_ATTACHMENT_MAX_FILES,
+            "max_file_bytes": settings.INTAKE_ATTACHMENT_MAX_FILE_BYTES,
+            "max_total_bytes": settings.INTAKE_ATTACHMENT_MAX_TOTAL_BYTES,
+        }
+        for key, ceiling in limits.items():
+            value = config.get(key)
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= ceiling):
+                return f"{key} must be a whole number from 1 to {ceiling}."
+
+        allowed_types = config.get("allowed_types")
+        if allowed_types is not None and (
+            not isinstance(allowed_types, list) or not allowed_types or any(kind not in ATTACHMENT_TYPES for kind in allowed_types)
+        ):
+            return f"allowed_types must be a non-empty list from: {', '.join(ATTACHMENT_TYPES)}"
         return None
 
     def _clean_fields(self):
@@ -197,7 +269,8 @@ class FormDestination(models.Model):
         'salesforce: {"static_fields": {"Company": "[not provided]"}, "task_subject": "...", '
         '"timestamp_fields": {"opt_in": "Terms_Accepted_Date__c"}} (all optional; '
         "timestamp_fields sets the date field to when the submission was received, if the checkbox was ticked) -- "
-        'email: {"to": ["team@mozilla.com"], "subject": "...", "reply_to_field": "email"} (reply_to_field optional)',
+        'email: {"to": ["team@mozilla.com"], "subject": "...", "reply_to_field": "email", "attachments": "attach"} '
+        "(reply_to_field optional; attachments is attach, link to the admin, or omit, default attach)",
     )
     field_map = models.JSONField(
         help_text='gsheet: {"email": "Business Email", "first_name": "First Name"} -- CMS field to the '
@@ -275,7 +348,10 @@ class FormDestination(models.Model):
             if schema and schema.get(reply_to_field) != "email":
                 raise ValidationError({"config": f"email reply_to_field {reply_to_field!r} must be an email field in the route's schema."})
 
-        unknown = set(self.config) - {"to", "subject", "reply_to_field"}
+        if self.config.get("attachments", "attach") not in EMAIL_ATTACHMENT_MODES:
+            raise ValidationError({"config": f"email attachments must be one of: {', '.join(EMAIL_ATTACHMENT_MODES)}"})
+
+        unknown = set(self.config) - {"to", "subject", "reply_to_field", "attachments"}
         if unknown:
             raise ValidationError({"config": f"email config has unknown keys: {', '.join(sorted(unknown))}"})
 
@@ -334,6 +410,27 @@ class FormSubmission(models.Model):
 
     def __str__(self):  # pragma: no cover
         return f"{self.route.form_id} @ {self.received_at:%Y-%m-%d %H:%M}"
+
+
+class FormAttachment(models.Model):
+    """A file uploaded with a public submission, stored in GCS. The visitor's filename is never kept."""
+
+    submission = models.ForeignKey(FormSubmission, on_delete=models.CASCADE, related_name="attachments")
+    position = models.PositiveSmallIntegerField(help_text="1-based order in the submission.")
+    object_name = models.CharField(max_length=500, help_text="GCS object in INTAKE_ATTACHMENTS_BUCKET.")
+    file_type = models.CharField(max_length=10, help_text="Detected from content: " + ", ".join(ATTACHMENT_TYPES))
+    content_type = models.CharField(max_length=100)
+    size = models.PositiveIntegerField(help_text="Bytes.")
+    sha256 = models.CharField(max_length=64)
+    # Only not_scanned for now; virus scanning (WT-2070) adds pending, clean, infected and error.
+    scan_status = models.CharField(max_length=20, choices=SCAN_STATUS, default="not_scanned")
+
+    class Meta:
+        ordering = ["submission", "position"]
+        unique_together = ("submission", "position")
+
+    def __str__(self):  # pragma: no cover
+        return f"{self.submission_id} attachment {self.position} ({self.file_type}, {self.size} bytes)"
 
 
 class FormDelivery(models.Model):

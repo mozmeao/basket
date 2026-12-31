@@ -7,6 +7,11 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.mail import BadHeaderError, EmailMessage
 from django.core.validators import validate_email
+from django.urls import reverse
+
+from google.api_core.exceptions import NotFound
+
+from basket.contact import attachments as attachment_storage
 
 
 class EmailConfigError(Exception):
@@ -47,6 +52,18 @@ def build_body(submission, destination):
         else:
             lines.append(f"{label}: {value}")
 
+    files = list(submission.attachments.all())
+    if files:
+        mode = destination.config.get("attachments", "attach")
+        lines.append("")
+        if mode == "attach":
+            lines.append(f"Attachments: {len(files)}, attached to this email.")
+        elif mode == "link":
+            lines.append("Attachments (Basket admin login required):")
+            lines.extend(f"    {file.position}. {file.file_type}, {file.size} bytes: {admin_attachment_url(file)}" for file in files)
+        else:
+            lines.append(f"Attachments: {len(files)}, available in the Basket admin.")
+
     route = submission.route
     lines += [
         "",
@@ -60,13 +77,18 @@ def build_body(submission, destination):
     return "\n".join(lines) + "\n"
 
 
+def admin_attachment_url(attachment):
+    path = reverse("admin:contact_formsubmission_attachment", args=[attachment.submission_id, attachment.position])
+    return settings.INTAKE_ADMIN_BASE_URL.rstrip("/") + path
+
+
 def build_message(submission, destination):
     if not settings.INTAKE_EMAIL_FROM:
         raise EmailConfigError("INTAKE_EMAIL_FROM is not set")
     config = destination.config
     # Short reference in the subject so replies and searches find the submission; the full ID is in the body.
     reference = str(submission.request_id)[:8] if submission.request_id else f"#{submission.pk}"
-    return EmailMessage(
+    message = EmailMessage(
         subject=f"{_one_line(config['subject'])} [{reference}]",
         body=build_body(submission, destination),
         from_email=settings.INTAKE_EMAIL_FROM,
@@ -74,11 +96,18 @@ def build_message(submission, destination):
         to=list(config["to"]),
         reply_to=_reply_to(submission.payload.get("data") or {}, config.get("reply_to_field")),
     )
+    if config.get("attachments", "attach") == "attach":
+        for file in submission.attachments.all():
+            # A neutral name: the visitor's filename is never kept.
+            name = f"attachment-{file.position}.{attachment_storage.extension_of(file.file_type)}"
+            message.attach(name, attachment_storage.download(file.object_name), file.content_type)
+    return message
 
 
 def is_permanent_error(exc):
     """True when retrying the same message can't succeed: bad configuration, or the server rejected it outright (5xx)."""
-    if isinstance(exc, EmailConfigError | BadHeaderError | KeyError | TypeError | ValueError):
+    # NotFound: the stored attachment is gone (e.g. purged), so it can never be attached.
+    if isinstance(exc, EmailConfigError | BadHeaderError | KeyError | TypeError | ValueError | NotFound):
         return True
     if isinstance(exc, smtplib.SMTPRecipientsRefused):
         return all(code >= 500 for code, _message in exc.recipients.values())

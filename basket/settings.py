@@ -262,6 +262,13 @@ INTAKE_PUBLIC_MAX_FIELD_LENGTH = config("INTAKE_PUBLIC_MAX_FIELD_LENGTH", parser
 # The sender must be verified in SES. Recipients are limited to these domains, matching the SES IAM policy.
 INTAKE_EMAIL_FROM = config("INTAKE_EMAIL_FROM", default="")
 INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS = config("INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS", parser=ListOf(str), default="mozilla.com")
+# Attachments on public intake: a private GCS bucket, and ceilings for each route's own limits.
+INTAKE_ATTACHMENTS_BUCKET = config("INTAKE_ATTACHMENTS_BUCKET", default="")
+INTAKE_ATTACHMENT_MAX_FILES = config("INTAKE_ATTACHMENT_MAX_FILES", parser=int, default="4")
+INTAKE_ATTACHMENT_MAX_FILE_BYTES = config("INTAKE_ATTACHMENT_MAX_FILE_BYTES", parser=int, default=str(5 * 1024 * 1024))
+INTAKE_ATTACHMENT_MAX_TOTAL_BYTES = config("INTAKE_ATTACHMENT_MAX_TOTAL_BYTES", parser=int, default=str(10 * 1024 * 1024))
+# Base URL for admin links in intake emails (the admin may be served from a different host than the API).
+INTAKE_ADMIN_BASE_URL = config("INTAKE_ADMIN_BASE_URL", default=SITE_URL)
 # Honour each route's dev_origins (e.g. http://localhost:8000). Keep off in production.
 INTAKE_ALLOW_DEV_ORIGINS = config("INTAKE_ALLOW_DEV_ORIGINS", parser=bool, default="false")
 ENTERPRISE_CONTACT_SINK = config("ENTERPRISE_CONTACT_SINK", default="google_sheets")
