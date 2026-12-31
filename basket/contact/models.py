@@ -1,3 +1,6 @@
+import re
+from urllib.parse import urlsplit
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
@@ -5,6 +8,26 @@ from django.db import models
 DEST_TYPES = [("gsheet", "Google Sheet"), ("salesforce", "Salesforce (Lead and Task)")]
 
 STATUS = [("queued", "queued"), ("delivered", "delivered"), ("failed", "failed")]
+
+# Field types the public endpoint can validate; see basket.contact.intake_public.validate_fields.
+FIELD_TYPES = ("text", "email", "url", "choice", "multichoice")
+FIELD_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+RATE_RE = re.compile(r"^(\d+)/(\d*)([smhd])$")
+_RATE_UNIT_SECONDS = {"s": 1, "m": 60, "h": 60 * 60, "d": 24 * 60 * 60}
+
+
+def parse_rate(rate):
+    """Split a django-ratelimit rate such as "5/h" or "10/15m" into (count, window in seconds); None if malformed."""
+    match = RATE_RE.match(rate or "")
+    if not match:
+        return None
+    count, multiplier, unit = match.groups()
+    return int(count), int(multiplier or 1) * _RATE_UNIT_SECONDS[unit]
+
+
+def _origin_of(url):
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 class FormRoute(models.Model):
@@ -19,13 +42,147 @@ class FormRoute(models.Model):
         help_text="Days to keep stored submissions; purge_intake_submissions deletes them after this, once every delivery has finished.",
     )
 
+    # Public (browser) intake at /api/v1/intake/public/<form_id>/. See docs/intake.rst.
+    public = models.BooleanField(
+        default=False, db_default=False, help_text="Accept browser submissions on the public endpoint (in addition to signed partner posts)."
+    )
+    allowed_origins = models.JSONField(
+        default=list, blank=True, help_text='Exact origins allowed to post, e.g. ["https://www.mozilla.org"]. Required when public.'
+    )
+    dev_origins = models.JSONField(
+        default=list,
+        blank=True,
+        help_text='Extra origins for local development, e.g. ["http://localhost:8000"]; ignored unless INTAKE_ALLOW_DEV_ORIGINS is on.',
+    )
+    fields = models.JSONField(
+        default=list,
+        blank=True,
+        help_text='Public field schema: [{"name": "email", "type": "email", "required": true, "max_length": 255}, '
+        '{"name": "product", "type": "choice", "choices": ["firefox", "other"]}]. Types: ' + ", ".join(FIELD_TYPES) + ". "
+        "Fields not listed are rejected.",
+    )
+    honeypot_field = models.CharField(
+        max_length=64, blank=True, default="", db_default="", help_text="Hidden field bots fill in; a filled-in one gets a fake success."
+    )
+    redirect_success = models.URLField(
+        max_length=500, blank=True, default="", db_default="", help_text="Where plain (no-JS) form posts go after success; on an allowed origin."
+    )
+    redirect_error = models.URLField(
+        max_length=500, blank=True, default="", db_default="", help_text="Where plain (no-JS) form posts go after an error; on an allowed origin."
+    )
+    rate_limit = models.CharField(
+        max_length=20, blank=True, default="", db_default="", help_text='Per-IP limit, e.g. "5/h". Blank uses INTAKE_PUBLIC_RATE_LIMIT.'
+    )
+    daily_cap = models.PositiveIntegerField(
+        null=True, blank=True, help_text="Accepted public submissions per UTC day. Blank uses INTAKE_PUBLIC_DAILY_CAP."
+    )
+
     def __str__(self):  # pragma: no cover
         return f"{self.name} ({self.form_id})"
 
+    @property
+    def effective_rate_limit(self):
+        return self.rate_limit or settings.INTAKE_PUBLIC_RATE_LIMIT
+
+    @property
+    def effective_daily_cap(self):
+        return self.daily_cap if self.daily_cap is not None else settings.INTAKE_PUBLIC_DAILY_CAP
+
+    def origins(self):
+        """Origins the public endpoint accepts for this route right now."""
+        origins = list(self.allowed_origins or [])
+        if settings.INTAKE_ALLOW_DEV_ORIGINS:
+            origins += list(self.dev_origins or [])
+        return origins
+
     def clean(self):
         super().clean()
+        errors = {}
         if self.retention_days is not None and not 1 <= self.retention_days <= settings.INTAKE_MAX_RETENTION_DAYS:
-            raise ValidationError({"retention_days": f"Must be between 1 and {settings.INTAKE_MAX_RETENTION_DAYS} days."})
+            errors["retention_days"] = f"Must be between 1 and {settings.INTAKE_MAX_RETENTION_DAYS} days."
+
+        for name, schemes in (("allowed_origins", ("https",)), ("dev_origins", ("http", "https"))):
+            message = self._clean_origins(getattr(self, name), schemes)
+            if message:
+                errors[name] = message
+        if self.public and not self.allowed_origins:
+            errors.setdefault("allowed_origins", "A public route needs at least one allowed origin.")
+
+        if self.honeypot_field and not FIELD_NAME_RE.match(self.honeypot_field):
+            errors["honeypot_field"] = "Use letters, digits, - and _ only (at most 64)."
+
+        message = self._clean_fields()
+        if message:
+            errors["fields"] = message
+        elif self.public and not self.fields:
+            errors["fields"] = "A public route needs a field schema."
+
+        # Redirects only ever go to the route's own origins, so the endpoint can't be used as an open redirect.
+        if "allowed_origins" not in errors and "dev_origins" not in errors:
+            permitted = set(self.allowed_origins) | set(self.dev_origins)
+            for name in ("redirect_success", "redirect_error"):
+                url = getattr(self, name)
+                if url and _origin_of(url) not in permitted:
+                    errors[name] = "Must be on one of the allowed origins."
+
+        if self.rate_limit:
+            parsed, ceiling = parse_rate(self.rate_limit), parse_rate(settings.INTAKE_PUBLIC_MAX_RATE_LIMIT)
+            if parsed is None:
+                errors["rate_limit"] = 'Use a rate like "5/h", "20/d" or "10/15m".'
+            elif parsed[0] / parsed[1] > ceiling[0] / ceiling[1]:
+                errors["rate_limit"] = f"Must be no more than {settings.INTAKE_PUBLIC_MAX_RATE_LIMIT}."
+
+        if self.daily_cap is not None and not 1 <= self.daily_cap <= settings.INTAKE_PUBLIC_MAX_DAILY_CAP:
+            errors["daily_cap"] = f"Must be between 1 and {settings.INTAKE_PUBLIC_MAX_DAILY_CAP}."
+
+        if errors:
+            raise ValidationError(errors)
+
+    @staticmethod
+    def _clean_origins(origins, schemes):
+        if not isinstance(origins, list):
+            return "Must be a JSON list of origins."
+        for origin in origins:
+            parts = urlsplit(origin) if isinstance(origin, str) else None
+            # An origin is exactly scheme://host[:port]: no path, query, trailing slash or upper case.
+            if not parts or parts.scheme not in schemes or not parts.netloc or origin != _origin_of(origin) or origin != origin.lower():
+                return f"{origin!r} is not an origin: use {' or '.join(f'{scheme}://' for scheme in schemes)}host with no path, in lower case."
+        return None
+
+    def _clean_fields(self):
+        if not isinstance(self.fields, list):
+            return "Must be a JSON list of field definitions."
+        names = set()
+        for field in self.fields:
+            if not isinstance(field, dict) or not isinstance(field.get("name"), str) or not FIELD_NAME_RE.match(field["name"]):
+                return f"Each field needs a name of letters, digits, - and _ only: {field!r}"
+            name = field["name"]
+            if name in names:
+                return f"Field {name!r} is defined more than once."
+            if name == self.honeypot_field:
+                return f"Field {name!r} is also the honeypot field."
+            names.add(name)
+
+            unknown_keys = set(field) - {"name", "type", "required", "max_length", "choices"}
+            if unknown_keys:
+                return f"Field {name!r} has unknown keys: {', '.join(sorted(unknown_keys))}"
+            if field.get("type") not in FIELD_TYPES:
+                return f"Field {name!r} needs a type, one of: {', '.join(FIELD_TYPES)}"
+            if not isinstance(field.get("required", False), bool):
+                return f"Field {name!r}: required must be true or false."
+            max_length = field.get("max_length")
+            if max_length is not None and (
+                not isinstance(max_length, int) or isinstance(max_length, bool) or not 1 <= max_length <= settings.INTAKE_PUBLIC_MAX_FIELD_LENGTH
+            ):
+                return f"Field {name!r}: max_length must be a whole number from 1 to {settings.INTAKE_PUBLIC_MAX_FIELD_LENGTH}."
+
+            choices = field.get("choices")
+            if field["type"] in ("choice", "multichoice"):
+                if not isinstance(choices, list) or not choices or not all(isinstance(choice, str) and choice for choice in choices):
+                    return f"Field {name!r} needs a non-empty list of choices."
+            elif choices is not None:
+                return f"Field {name!r}: only choice and multichoice fields take choices."
+        return None
 
 
 class FormDestination(models.Model):
@@ -126,6 +283,8 @@ class FormSubmission(models.Model):
     source_url = models.URLField(blank=True, max_length=2000)
     received_at = models.DateTimeField(auto_now_add=True)
     status = models.CharField(max_length=20, choices=STATUS, default="queued")
+    # Set by the public endpoint and returned to the visitor; nullable so signed posts and older rows don't need one.
+    request_id = models.UUIDField(null=True, blank=True, db_index=True)
 
     def __str__(self):  # pragma: no cover
         return f"{self.route.form_id} @ {self.received_at:%Y-%m-%d %H:%M}"

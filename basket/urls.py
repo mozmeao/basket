@@ -7,6 +7,7 @@ from watchman import views as watchman_views
 
 from basket.contact.api import contact_router
 from basket.contact.intake_api import intake_router
+from basket.contact.views import public_intake
 from basket.news.api import api, news_router, user_router
 from basket.news.views import fxa_callback, fxa_start
 
@@ -22,6 +23,8 @@ urlpatterns = [
     path("watchman/", watchman_views.dashboard, name="watchman.dashboard"),
     path("healthz/", watchman_views.ping, name="watchman.ping"),
     path("readiness/", watchman_views.status, name="watchman.status"),
+    # Ahead of the ninja API so it isn't shadowed; a plain view, since it takes form posts and can redirect.
+    path("api/v1/intake/public/<str:form_id>/", public_intake, name="intake.public"),
     path("", api.urls),
     path("news/", include("basket.news.urls")),
     path("fxa/", fxa_start),

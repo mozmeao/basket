@@ -16,8 +16,29 @@ class FormDestinationInline(admin.TabularInline):
 @admin.register(FormRoute)
 class FormRouteAdmin(admin.ModelAdmin):
     inlines = [FormDestinationInline]
-    list_display = ["form_id", "name", "active", "retention_days", "created_by", "created_at"]
+    list_display = ["form_id", "name", "active", "public", "retention_days", "created_by", "created_at"]
+    list_filter = ["active", "public"]
     actions = ["test_delivery"]
+    fieldsets = [
+        (None, {"fields": ["form_id", "name", "active", "created_by", "retention_days"]}),
+        (
+            "Public intake",
+            {
+                "description": "Browser posts to /api/v1/intake/public/&lt;form_id&gt;/. Signed partner posts are unaffected by these settings.",
+                "fields": [
+                    "public",
+                    "allowed_origins",
+                    "dev_origins",
+                    "fields",
+                    "honeypot_field",
+                    "redirect_success",
+                    "redirect_error",
+                    "rate_limit",
+                    "daily_cap",
+                ],
+            },
+        ),
+    ]
 
     @admin.action(
         description="Send a test submission through each active destination "

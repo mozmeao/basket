@@ -229,7 +229,8 @@ BRAZE_MESSAGE_ID_MAP = {
 
 CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_HEADERS = (*default_headers, "x-api-key")
-CORS_URLS_REGEX = r"^/(api/|news/|subscribe)"
+# The public intake endpoint sets its own CORS headers, for each route's allowed origins only.
+CORS_URLS_REGEX = r"^/(api/(?!v1/intake/public/)|news/|subscribe)"
 
 # view rate limiting
 RATELIMIT_VIEW = "basket.news.views.ratelimited"
@@ -248,6 +249,17 @@ INTAKE_SIGNATURE_TOLERANCE_SECONDS = config("INTAKE_SIGNATURE_TOLERANCE_SECONDS"
 INTAKE_RATE_LIMIT = config("INTAKE_RATE_LIMIT", default="60/m")
 # Upper bound for FormRoute.retention_days; purge_intake_submissions deletes stored submissions after that.
 INTAKE_MAX_RETENTION_DAYS = config("INTAKE_MAX_RETENTION_DAYS", parser=int, default="365")
+# Public (browser) intake: per-route settings fall back to these defaults and are capped by the maximums.
+INTAKE_PUBLIC_RATE_LIMIT = config("INTAKE_PUBLIC_RATE_LIMIT", default="10/h")
+INTAKE_PUBLIC_MAX_RATE_LIMIT = config("INTAKE_PUBLIC_MAX_RATE_LIMIT", default="60/h")
+INTAKE_PUBLIC_DAILY_CAP = config("INTAKE_PUBLIC_DAILY_CAP", parser=int, default="500")
+INTAKE_PUBLIC_MAX_DAILY_CAP = config("INTAKE_PUBLIC_MAX_DAILY_CAP", parser=int, default="10000")
+# Request body limit for routes without attachments.
+INTAKE_PUBLIC_MAX_BODY_BYTES = config("INTAKE_PUBLIC_MAX_BODY_BYTES", parser=int, default=str(64 * 1024))
+# Default and ceiling for a field's max_length in a route's schema.
+INTAKE_PUBLIC_MAX_FIELD_LENGTH = config("INTAKE_PUBLIC_MAX_FIELD_LENGTH", parser=int, default="10000")
+# Honour each route's dev_origins (e.g. http://localhost:8000). Keep off in production.
+INTAKE_ALLOW_DEV_ORIGINS = config("INTAKE_ALLOW_DEV_ORIGINS", parser=bool, default="false")
 ENTERPRISE_CONTACT_SINK = config("ENTERPRISE_CONTACT_SINK", default="google_sheets")
 GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID = config("GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID", default="")
 GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON = config("GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON", default="")
