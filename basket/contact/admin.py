@@ -42,7 +42,7 @@ class FormRouteAdmin(admin.ModelAdmin):
 
     @admin.action(
         description="Send a test submission through each active destination "
-        "(writes a real row to a Google Sheet, or a real Lead and Task to Salesforce)",
+        "(writes a real row to a Google Sheet, a real Lead and Task to Salesforce, or sends a real email)",
         permissions=["change"],
     )
     def test_delivery(self, request, queryset):
@@ -52,7 +52,8 @@ class FormRouteAdmin(admin.ModelAdmin):
                 self.message_user(request, f"{route.form_id}: no active destinations to test.", messages.WARNING)
                 continue
 
-            fields = {field for destination in destinations for field in destination.field_map} | {"email", "first_name"}
+            schema_fields = {field["name"] for field in route.fields or [] if isinstance(field, dict) and "name" in field}
+            fields = {field for destination in destinations for field in destination.field_map} | schema_fields | {"email", "first_name"}
             data = {field: f"basket-admin-test_{field}" for field in fields}
             data["email"] = "basket-admin-test_email@example.invalid"
             # Salesforce rejects free text in picklist, email, number and date fields, so send values it accepts.

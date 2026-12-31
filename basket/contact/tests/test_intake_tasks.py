@@ -5,7 +5,7 @@ import pytest
 
 from basket.contact import intake_tasks
 from basket.contact.backends import salesforce as sf
-from basket.contact.intake_tasks import DELIVERY_TASKS, _build_row, _claim_row, deliver_to_gsheet, deliver_to_salesforce
+from basket.contact.intake_tasks import DELIVERY_TASKS, _build_row, _claim_row, deliver_to_email, deliver_to_gsheet, deliver_to_salesforce
 from basket.contact.models import FormDelivery, FormDestination, FormRoute, FormSubmission
 
 
@@ -380,7 +380,7 @@ class TestDeliverToGsheet:
 
 class TestDeliveryTasks:
     def test_every_dest_type_maps_to_its_task(self):
-        assert DELIVERY_TASKS == {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce}
+        assert DELIVERY_TASKS == {"gsheet": deliver_to_gsheet, "salesforce": deliver_to_salesforce, "email": deliver_to_email}
 
 
 @pytest.fixture

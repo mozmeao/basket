@@ -1,0 +1,88 @@
+"""Email delivery for form intake: one plain-text message per submission, sent through the default email backend."""
+
+import smtplib
+import unicodedata
+
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.mail import BadHeaderError, EmailMessage
+from django.core.validators import validate_email
+
+
+class EmailConfigError(Exception):
+    """A problem with configuration rather than the mail server, so retrying won't help."""
+
+
+def _one_line(value):
+    # Header values: no line breaks or other control characters.
+    return "".join(" " if unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") else char for char in str(value)).strip()
+
+
+def _as_text(value):
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    return "" if value is None else str(value)
+
+
+def _reply_to(data, field):
+    address = _one_line(data.get(field, "")) if field else ""
+    if not address:
+        return []
+    try:
+        validate_email(address)
+    except ValidationError:
+        return []
+    return [address]
+
+
+def build_body(submission, destination):
+    data = submission.payload.get("data") or {}
+    field_map = destination.field_map or {field: field for field in data}
+    lines = []
+    for field, label in field_map.items():
+        value = _as_text(data.get(field, "")).strip()
+        if "\n" in value:
+            lines.append(f"{label}:")
+            lines.extend(f"    {line}" for line in value.splitlines())
+        else:
+            lines.append(f"{label}: {value}")
+
+    route = submission.route
+    lines += [
+        "",
+        "--",
+        f"Form: {route.name} ({route.form_id})",
+        f"Submission: {submission.pk}",
+        f"Request ID: {submission.request_id or '-'}",
+        f"Received: {submission.received_at:%Y-%m-%d %H:%M:%S} UTC",
+        f"Source: {submission.source_url or '-'}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def build_message(submission, destination):
+    if not settings.INTAKE_EMAIL_FROM:
+        raise EmailConfigError("INTAKE_EMAIL_FROM is not set")
+    config = destination.config
+    # Short reference in the subject so replies and searches find the submission; the full ID is in the body.
+    reference = str(submission.request_id)[:8] if submission.request_id else f"#{submission.pk}"
+    return EmailMessage(
+        subject=f"{_one_line(config['subject'])} [{reference}]",
+        body=build_body(submission, destination),
+        from_email=settings.INTAKE_EMAIL_FROM,
+        # Recipients only ever come from the destination's config, never from the submission.
+        to=list(config["to"]),
+        reply_to=_reply_to(submission.payload.get("data") or {}, config.get("reply_to_field")),
+    )
+
+
+def is_permanent_error(exc):
+    """True when retrying the same message can't succeed: bad configuration, or the server rejected it outright (5xx)."""
+    if isinstance(exc, EmailConfigError | BadHeaderError | KeyError | TypeError | ValueError):
+        return True
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        return all(code >= 500 for code, _message in exc.recipients.values())
+    # Authentication failures (535) are a credentials problem that an infra fix resolves, so keep retrying those.
+    if isinstance(exc, smtplib.SMTPSenderRefused | smtplib.SMTPDataError):
+        return exc.smtp_code >= 500
+    return False

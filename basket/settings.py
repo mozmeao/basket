@@ -258,6 +258,10 @@ INTAKE_PUBLIC_MAX_DAILY_CAP = config("INTAKE_PUBLIC_MAX_DAILY_CAP", parser=int, 
 INTAKE_PUBLIC_MAX_BODY_BYTES = config("INTAKE_PUBLIC_MAX_BODY_BYTES", parser=int, default=str(64 * 1024))
 # Default and ceiling for a field's max_length in a route's schema.
 INTAKE_PUBLIC_MAX_FIELD_LENGTH = config("INTAKE_PUBLIC_MAX_FIELD_LENGTH", parser=int, default="10000")
+# Email destination: sent through the default email backend (EMAIL_HOST etc., the SES SMTP endpoint in production).
+# The sender must be verified in SES. Recipients are limited to these domains, matching the SES IAM policy.
+INTAKE_EMAIL_FROM = config("INTAKE_EMAIL_FROM", default="")
+INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS = config("INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS", parser=ListOf(str), default="mozilla.com")
 # Honour each route's dev_origins (e.g. http://localhost:8000). Keep off in production.
 INTAKE_ALLOW_DEV_ORIGINS = config("INTAKE_ALLOW_DEV_ORIGINS", parser=bool, default="false")
 ENTERPRISE_CONTACT_SINK = config("ENTERPRISE_CONTACT_SINK", default="google_sheets")

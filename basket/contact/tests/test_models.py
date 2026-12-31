@@ -47,7 +47,7 @@ class TestFormDestination:
 
     def test_offered_types_all_have_a_delivery_task(self):
         # A type without a task would silently enqueue nothing.
-        assert [dest_type for dest_type, _label in DEST_TYPES] == ["gsheet", "salesforce"]
+        assert [dest_type for dest_type, _label in DEST_TYPES] == ["gsheet", "salesforce", "email"]
         assert {dest_type for dest_type, _label in DEST_TYPES} == set(DELIVERY_TASKS)
 
     def test_deleting_route_cascades_to_destinations(self, route):

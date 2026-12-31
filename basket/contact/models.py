@@ -3,9 +3,10 @@ from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import models
 
-DEST_TYPES = [("gsheet", "Google Sheet"), ("salesforce", "Salesforce (Lead and Task)")]
+DEST_TYPES = [("gsheet", "Google Sheet"), ("salesforce", "Salesforce (Lead and Task)"), ("email", "Email (SES)")]
 
 STATUS = [("queued", "queued"), ("delivered", "delivered"), ("failed", "failed")]
 
@@ -195,14 +196,16 @@ class FormDestination(models.Model):
         help_text='gsheet: {"sheet_id": "...", "tab": "Responses"} -- '
         'salesforce: {"static_fields": {"Company": "[not provided]"}, "task_subject": "...", '
         '"timestamp_fields": {"opt_in": "Terms_Accepted_Date__c"}} (all optional; '
-        "timestamp_fields sets the date field to when the submission was received, if the checkbox was ticked)",
+        "timestamp_fields sets the date field to when the submission was received, if the checkbox was ticked) -- "
+        'email: {"to": ["team@mozilla.com"], "subject": "...", "reply_to_field": "email"} (reply_to_field optional)',
     )
     field_map = models.JSONField(
         help_text='gsheet: {"email": "Business Email", "first_name": "First Name"} -- CMS field to the '
         "sheet's own header text (row 1), matched at delivery time -- not a fixed column letter, so "
         "reordering columns or adding new ones later doesn't misalign already-delivered rows. "
         'salesforce: {"email": "Email", "last_name": "LastName"} -- CMS field to the Salesforce Lead API field name; '
-        "LastName and Company must be mapped or set in static_fields (a static value is the fallback when the mapped field is blank)."
+        "LastName and Company must be mapped or set in static_fields (a static value is the fallback when the mapped field is blank). "
+        'email: {"url": "Website URL", "details": "Details"} -- CMS field to the label shown in the email, in this order.'
     )
     active = models.BooleanField(default=True)
     next_row = models.PositiveIntegerField(
@@ -233,8 +236,51 @@ class FormDestination(models.Model):
             self._clean_field_map()
             self._clean_salesforce_required_fields()
 
+        if self.dest_type == "email":
+            self._clean_email_config()
+            if self.field_map:
+                self._clean_field_map()
+
+    def _clean_email_config(self):
+        if not isinstance(self.config, dict):
+            raise ValidationError({"config": "email config must be a JSON object."})
+
+        recipients = self.config.get("to")
+        if not isinstance(recipients, list) or not recipients:
+            raise ValidationError({"config": "email config needs to: a non-empty list of addresses."})
+        allowed_domains = {domain.lower() for domain in settings.INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS}
+        for address in recipients:
+            try:
+                validate_email(address)
+            except (ValidationError, TypeError):
+                raise ValidationError({"config": f"email to: {address!r} is not a valid address."}) from None
+            # Exact domain, so a lookalike subdomain can't slip through; SES's IAM policy enforces the same.
+            if address.rsplit("@", 1)[1].lower() not in allowed_domains:
+                raise ValidationError({"config": f"email to: {address!r} is not in an allowed domain ({', '.join(sorted(allowed_domains))})."})
+
+        subject = self.config.get("subject")
+        if not isinstance(subject, str) or not subject.strip() or any(char in subject for char in "\r\n"):
+            raise ValidationError({"config": "email config needs subject: one line of non-empty text."})
+
+        reply_to_field = self.config.get("reply_to_field")
+        if reply_to_field is not None:
+            if not isinstance(reply_to_field, str) or not reply_to_field:
+                raise ValidationError({"config": "email reply_to_field must be a field name when set."})
+            # Only checkable for routes with a schema; signed partners send free-form data.
+            try:
+                route_fields = self.route.fields or []
+            except FormRoute.DoesNotExist:
+                route_fields = []
+            schema = {field.get("name"): field.get("type") for field in route_fields if isinstance(field, dict)}
+            if schema and schema.get(reply_to_field) != "email":
+                raise ValidationError({"config": f"email reply_to_field {reply_to_field!r} must be an email field in the route's schema."})
+
+        unknown = set(self.config) - {"to", "subject", "reply_to_field"}
+        if unknown:
+            raise ValidationError({"config": f"email config has unknown keys: {', '.join(sorted(unknown))}"})
+
     def _clean_field_map(self):
-        target_description = "header text" if self.dest_type == "gsheet" else "Salesforce field names"
+        target_description = {"gsheet": "header text", "salesforce": "Salesforce field names"}.get(self.dest_type, "labels")
         if not isinstance(self.field_map, dict):
             raise ValidationError({"field_map": f"{self.dest_type} field_map must be a JSON object mapping CMS field to {target_description}."})
 
