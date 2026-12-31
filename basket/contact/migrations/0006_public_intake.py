@@ -13,7 +13,10 @@ class Migration(migrations.Migration):
             model_name="formroute",
             name="allowed_origins",
             field=models.JSONField(
-                blank=True, default=list, help_text='Exact origins allowed to post, e.g. ["https://www.mozilla.org"]. Required when public.'
+                blank=True,
+                db_default=[],
+                default=list,
+                help_text='Exact origins allowed to post, e.g. ["https://www.mozilla.org"]. Required when public.',
             ),
         ),
         migrations.AddField(
@@ -28,6 +31,7 @@ class Migration(migrations.Migration):
             name="dev_origins",
             field=models.JSONField(
                 blank=True,
+                db_default=[],
                 default=list,
                 help_text='Extra origins for local development, e.g. ["http://localhost:8000"]; ignored unless INTAKE_ALLOW_DEV_ORIGINS is on.',
             ),
@@ -37,6 +41,7 @@ class Migration(migrations.Migration):
             name="fields",
             field=models.JSONField(
                 blank=True,
+                db_default=[],
                 default=list,
                 help_text=(
                     'Public field schema: [{"name": "email", "type": "email", "required": true, "max_length": 255}, '

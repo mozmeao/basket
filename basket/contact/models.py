@@ -54,15 +54,17 @@ class FormRoute(models.Model):
         default=False, db_default=False, help_text="Accept browser submissions on the public endpoint (in addition to signed partner posts)."
     )
     allowed_origins = models.JSONField(
-        default=list, blank=True, help_text='Exact origins allowed to post, e.g. ["https://www.mozilla.org"]. Required when public.'
+        default=list, db_default=[], blank=True, help_text='Exact origins allowed to post, e.g. ["https://www.mozilla.org"]. Required when public.'
     )
     dev_origins = models.JSONField(
         default=list,
+        db_default=[],
         blank=True,
         help_text='Extra origins for local development, e.g. ["http://localhost:8000"]; ignored unless INTAKE_ALLOW_DEV_ORIGINS is on.',
     )
     fields = models.JSONField(
         default=list,
+        db_default=[],
         blank=True,
         help_text='Public field schema: [{"name": "email", "type": "email", "required": true, "max_length": 255}, '
         '{"name": "product", "type": "choice", "choices": ["firefox", "other"]}]. Types: ' + ", ".join(FIELD_TYPES) + ". "
@@ -85,6 +87,7 @@ class FormRoute(models.Model):
     )
     attachments = models.JSONField(
         default=dict,
+        db_default={},
         blank=True,
         help_text='File uploads on the public endpoint, e.g. {"enabled": true, "field": "attachment", "required": false, "max_files": 1, '
         '"max_file_bytes": 5242880, "max_total_bytes": 5242880, "allowed_types": ["png", "jpeg", "gif", "webp"]}. '

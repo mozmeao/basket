@@ -15,6 +15,7 @@ class Migration(migrations.Migration):
             name="attachments",
             field=models.JSONField(
                 blank=True,
+                db_default={},
                 default=dict,
                 help_text=(
                     'File uploads on the public endpoint, e.g. {"enabled": true, "field": "attachment", "required": '
