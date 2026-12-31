@@ -2,6 +2,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
@@ -9,7 +10,7 @@ import sentry_sdk
 
 from basket import metrics
 from basket.contact import attachments
-from basket.contact.models import FormAttachment, FormRoute, FormSubmission
+from basket.contact.models import FormAttachment, FormDelivery, FormRoute, FormSubmission
 
 BATCH_SIZE = 500
 
@@ -67,15 +68,21 @@ class Command(BaseCommand):
         ids = list(queryset.values_list("pk", flat=True))
         deleted = 0
         for start in range(0, len(ids), BATCH_SIZE):
-            batch = set(ids[start : start + BATCH_SIZE])
-            # Stored files go first; a submission whose files can't be deleted is kept, so the next run retries it.
-            for attachment in FormAttachment.objects.filter(submission_id__in=batch):
-                try:
-                    attachments.delete(attachment.object_name)
-                except Exception as exc:
-                    sentry_sdk.capture_exception(exc)
-                    batch.discard(attachment.submission_id)
-            # Deliveries and attachment rows cascade with their submission.
-            FormSubmission.objects.filter(pk__in=batch).delete()
+            with transaction.atomic():
+                # Lock the deliveries, then check again: an admin resend or an RQ retry may have picked one up since
+                # the list was made. Both change deliveries under the same row locks, so they wait for this batch
+                # and then find nothing to resend.
+                candidates = ids[start : start + BATCH_SIZE]
+                list(FormDelivery.objects.select_for_update().filter(submission_id__in=candidates).values_list("pk", flat=True))
+                batch = set(queryset.filter(pk__in=candidates).values_list("pk", flat=True))
+                # Stored files go first; a submission whose files can't be deleted is kept, so the next run retries it.
+                for attachment in FormAttachment.objects.filter(submission_id__in=batch):
+                    try:
+                        attachments.delete(attachment.object_name)
+                    except Exception as exc:
+                        sentry_sdk.capture_exception(exc)
+                        batch.discard(attachment.submission_id)
+                # Deliveries and attachment rows cascade with their submission.
+                FormSubmission.objects.filter(pk__in=batch).delete()
             deleted += len(batch)
         return deleted

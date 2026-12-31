@@ -143,3 +143,18 @@ class TestPurgeIntakeSubmissions:
         FormDelivery.objects.filter(submission=failed).update(updated_at=timezone.now() - retry_window() - timedelta(minutes=1))
         _purge()
         assert not FormSubmission.objects.filter(pk=failed.pk).exists()
+
+    def test_rechecks_under_lock_so_a_concurrent_resend_wins(self, route, destination, mocker):
+        # An admin resend flips the delivery back to queued after the purge listed it, but before its batch ran.
+        submission = _submission(route, destination, 31, "failed")
+        original = FormDelivery.objects.select_for_update
+
+        def resend_then_lock(*args, **kwargs):
+            FormDelivery.objects.filter(submission=submission).update(status="queued")
+            return original(*args, **kwargs)
+
+        mocker.patch.object(FormDelivery.objects, "select_for_update", side_effect=resend_then_lock)
+        mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_message")
+
+        assert "Deleted 0 submissions" in _purge()
+        assert FormSubmission.objects.filter(pk=submission.pk).exists()

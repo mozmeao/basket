@@ -278,3 +278,11 @@ class TestAdminDownload:
         response = admin_client.get(f"/admin/contact/formsubmission/{attachment.submission_id}/change/")
         assert response.status_code == 200
         assert self._url(attachment) in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_bad_schema_names_dont_crash_attachment_validation(route):
+    route.fields = [{"name": [], "type": "text"}]
+    with pytest.raises(ValidationError) as exc:
+        route.full_clean()
+    assert "fields" in exc.value.message_dict

@@ -69,19 +69,21 @@ def validate_fields(schema, post, ignore=()):
         name, field_type = field["name"], field["type"]
         keep_newlines = field_type not in _SINGLE_LINE_TYPES
         values = [_strip_control(value, keep_newlines).strip() for value in post.getlist(name)]
-        values = [value for value in values if value]
         max_length = field.get("max_length") or settings.INTAKE_PUBLIC_MAX_FIELD_LENGTH
 
         if field_type == "multichoice":
-            # dict.fromkeys de-duplicates and keeps the visitor's order.
-            data[name] = list(dict.fromkeys(values))
+            # Unticked boxes send nothing, so blanks here are just noise; dict.fromkeys de-duplicates in order.
+            values = list(dict.fromkeys(value for value in values if value))
+            data[name] = values
             if field.get("required") and not values:
                 errors.append({"field": name, "code": REQUIRED})
+            elif any(len(value) > max_length for value in values):
+                errors.append({"field": name, "code": TOO_LONG})
             elif any(value not in field["choices"] for value in values):
                 errors.append({"field": name, "code": INVALID_CHOICE})
             continue
 
-        # As QueryDict.get does, the last value wins if a field is sent twice.
+        # As QueryDict.get does, the last value wins if a field is sent twice, even when it is blank.
         value = values[-1] if values else ""
         data[name] = value
         if not value:

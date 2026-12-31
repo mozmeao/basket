@@ -217,7 +217,9 @@ class FormRoute(models.Model):
             return "Uploads need INTAKE_ATTACHMENTS_BUCKET set before the route can be active."
 
         field = config.get("field", "attachment")
-        schema_names = {item.get("name") for item in self.fields if isinstance(item, dict)} if isinstance(self.fields, list) else set()
+        schema = self.fields if isinstance(self.fields, list) else []
+        # Only well-formed names: a bad schema is reported by _clean_fields, and must not crash this check.
+        schema_names = {item["name"] for item in schema if isinstance(item, dict) and isinstance(item.get("name"), str)}
         if not isinstance(field, str) or not FIELD_NAME_RE.match(field):
             return "field must be a name of letters, digits, - and _ only."
         if field in schema_names or field == self.honeypot_field:
@@ -322,11 +324,11 @@ class FormDestination(models.Model):
 
         # field_map may be blank for email (list every field). A blank gsheet map would write empty rows; Salesforce's
         # required-field check below catches its own.
-        if self.dest_type == "gsheet" and self.field_map == {}:
-            raise ValidationError({"field_map": "gsheet needs at least one mapped field."})
-
-        if self.dest_type == "gsheet" and self.field_map:
-            self._clean_field_map()
+        # None is left to the field's own null check.
+        if self.dest_type == "gsheet" and self.field_map is not None:
+            self._clean_field_map()  # rejects [] and other non-objects
+            if not self.field_map:
+                raise ValidationError({"field_map": "gsheet needs at least one mapped field."})
 
         # Unconditional, so an empty list can't slip past and crash every delivery.
         if self.dest_type == "salesforce":

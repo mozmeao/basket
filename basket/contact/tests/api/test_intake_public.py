@@ -371,3 +371,23 @@ class TestQuotaReservation:
         assert response.status_code == 429
         assert cache.get(key) == 1  # its own increment was undone
         assert not FormSubmission.objects.exists()
+
+
+@pytest.mark.django_db
+class TestFieldEdgeCases:
+    def test_last_value_wins_even_when_blank(self, client, route):
+        response = _post(client, {**VALID, "product": ["firefox", ""]}, **JSON)
+        assert response.json()["fields"] == [{"field": "product", "code": "required"}]
+
+    def test_multichoice_values_respect_max_length(self, client, route):
+        route.fields = [*FIELDS[:1], {**FIELDS[1], "max_length": 4}, *FIELDS[2:]]
+        route.save()
+        response = _post(client, **JSON)  # "domain" is longer than 4
+        assert response.json()["fields"] == [{"field": "category", "code": "too_long"}]
+
+    def test_unsupported_charset_gets_the_error_contract(self, client, route):
+        response = client.post(_url(), data="url=x", content_type="application/x-www-form-urlencoded; charset=iso-8859-1", HTTP_ORIGIN=ORIGIN, **JSON)
+        assert response.status_code == 415
+        assert response.json()["error"] == "unsupported_media_type"
+        assert response["X-Request-Id"]
+        assert response["Access-Control-Allow-Origin"] == ORIGIN

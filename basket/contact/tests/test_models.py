@@ -359,7 +359,8 @@ class TestFieldMapBlanks:
         settings.INTAKE_EMAIL_ALLOWED_RECIPIENT_DOMAINS = ["mozilla.com"]
         FormDestination(route=route, dest_type="email", label="E", config={"to": ["a@mozilla.com"], "subject": "S"}, field_map={}).full_clean()
 
-    def test_gsheet_needs_a_mapping(self, route):
+    @pytest.mark.parametrize("field_map", [{}, [], "Email"])
+    def test_gsheet_needs_a_mapping(self, route, field_map):
         with pytest.raises(ValidationError) as exc:
-            FormDestination(route=route, dest_type="gsheet", label="S", config=GSHEET_CONFIG, field_map={}).full_clean()
+            FormDestination(route=route, dest_type="gsheet", label="S", config=GSHEET_CONFIG, field_map=field_map).full_clean()
         assert "field_map" in exc.value.message_dict

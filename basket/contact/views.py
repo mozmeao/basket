@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.cache import cache
-from django.core.exceptions import RequestDataTooBig, TooManyFieldsSent, TooManyFilesSent
+from django.core.exceptions import BadRequest, RequestDataTooBig, TooManyFieldsSent, TooManyFilesSent
 from django.db import DatabaseError
 from django.http import HttpResponse
 from django.http.multipartparser import MultiPartParserError
@@ -110,6 +110,9 @@ def _submit(request, route, request_id):
         post, files = request.POST, request.FILES
     except (RequestDataTooBig, TooManyFieldsSent, TooManyFilesSent) as exc:
         raise IntakeError("payload_too_large", detail=type(exc).__name__) from exc
+    except BadRequest as exc:
+        # e.g. a urlencoded body declaring a charset other than UTF-8.
+        raise IntakeError("unsupported_media_type", detail=str(exc)[:200]) from exc
     except MultiPartParserError as exc:
         raise IntakeError("invalid_fields", detail=f"unparseable body: {exc}", extra={"fields": []}) from exc
     if handler.error:
