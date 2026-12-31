@@ -353,6 +353,8 @@ SENSITIVE_REQUEST_FIELDS = {"description", "message"}
 
 # Request bodies on these paths are masked whole, apart from form_id.
 SENTRY_BODY_MASKED_FOR = ("/api/v1/intake/",)
+# Public intake takes the form ID from the URL, so a form_id in the body is just visitor data: mask all of it.
+SENTRY_BODY_MASKED_WHOLLY_FOR = ("/api/v1/intake/public/",)
 
 # Locals here hold submitted form data and Salesforce credentials, which key-based masking can't catch.
 SENTRY_FRAME_VARS_DROPPED_FOR = ("basket.contact.",)
@@ -386,7 +388,10 @@ def _scrub_event(event, mask):
         return None
     request = event.get("request")
     if isinstance(request, dict) and "data" in request:
-        if urlparse(request.get("url") or "").path.startswith(SENTRY_BODY_MASKED_FOR):
+        path = urlparse(request.get("url") or "").path
+        if path.startswith(SENTRY_BODY_MASKED_WHOLLY_FOR):
+            request["data"] = mask
+        elif path.startswith(SENTRY_BODY_MASKED_FOR):
             # Intake data takes any key a CMS form sends, so no field list can cover it; keep only form_id.
             body = request["data"]
             request["data"] = {"form_id": body.get("form_id"), "data": mask} if isinstance(body, dict) else mask
