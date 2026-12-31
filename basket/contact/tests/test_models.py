@@ -26,6 +26,18 @@ class TestFormRoute:
     def test_str(self, route):
         assert str(route) == "Enterprise Contact (enterprise-contact)"
 
+    def test_retention_defaults_to_90_days(self, route):
+        assert route.retention_days == 90
+        route.full_clean()
+
+    @pytest.mark.parametrize("days", [0, 366])
+    def test_retention_outside_limits_rejected(self, route, days, settings):
+        settings.INTAKE_MAX_RETENTION_DAYS = 365
+        route.retention_days = days
+        with pytest.raises(ValidationError) as exc:
+            route.full_clean()
+        assert "retention_days" in exc.value.message_dict
+
 
 @pytest.mark.django_db
 class TestFormDestination:

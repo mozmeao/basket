@@ -233,6 +233,10 @@ CORS_URLS_REGEX = r"^/(api/|news/|subscribe)"
 
 # view rate limiting
 RATELIMIT_VIEW = "basket.news.views.ratelimited"
+# How many X-Forwarded-For entries, counted from the right, our own infrastructure appends after the
+# client IP (1 behind the Google load balancer). 0 means use REMOTE_ADDR. See basket.base.utils.get_client_ip.
+TRUSTED_PROXY_COUNT = config("TRUSTED_PROXY_COUNT", parser=int, default="0")
+RATELIMIT_IP_META_KEY = "basket.base.utils.get_client_ip"
 EMAIL_SUBSCRIBE_RATE_LIMIT = config("EMAIL_SUBSCRIBE_RATE_LIMIT", default="4/5m")
 # Inbound `/users/assign/` webhook: per-identifier rate limit.
 ASSIGN_RATE_LIMIT = config("ASSIGN_RATE_LIMIT", default="4/5m")
@@ -242,6 +246,8 @@ CONTACT_ENTERPRISE_RATE_LIMIT = config("CONTACT_ENTERPRISE_RATE_LIMIT", default=
 INTAKE_SIGNATURE_TOLERANCE_SECONDS = config("INTAKE_SIGNATURE_TOLERANCE_SECONDS", parser=int, default="300")
 # Per-partner (X-Api-Key), not per-IP -- this is authenticated server-to-server traffic.
 INTAKE_RATE_LIMIT = config("INTAKE_RATE_LIMIT", default="60/m")
+# Upper bound for FormRoute.retention_days; purge_intake_submissions deletes stored submissions after that.
+INTAKE_MAX_RETENTION_DAYS = config("INTAKE_MAX_RETENTION_DAYS", parser=int, default="365")
 ENTERPRISE_CONTACT_SINK = config("ENTERPRISE_CONTACT_SINK", default="google_sheets")
 GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID = config("GOOGLE_SHEETS_CONTACT_SPREADSHEET_ID", default="")
 GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON = config("GOOGLE_SHEETS_CONTACT_CREDENTIALS_JSON", default="")

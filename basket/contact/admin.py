@@ -16,7 +16,7 @@ class FormDestinationInline(admin.TabularInline):
 @admin.register(FormRoute)
 class FormRouteAdmin(admin.ModelAdmin):
     inlines = [FormDestinationInline]
-    list_display = ["form_id", "name", "active", "created_by", "created_at"]
+    list_display = ["form_id", "name", "active", "retention_days", "created_by", "created_at"]
     actions = ["test_delivery"]
 
     @admin.action(

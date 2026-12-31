@@ -1,0 +1,93 @@
+from datetime import timedelta
+from io import StringIO
+
+from django.core.management import call_command
+from django.utils import timezone
+
+import pytest
+
+from basket.contact.models import FormDelivery, FormDestination, FormRoute, FormSubmission
+
+
+@pytest.fixture
+def route():
+    return FormRoute.objects.create(form_id="enterprise-contact", name="Enterprise Contact", created_by="dev@example.com", retention_days=30)
+
+
+@pytest.fixture
+def destination(route):
+    return FormDestination.objects.create(route=route, dest_type="gsheet", label="Sheet", config={"sheet_id": "s", "tab": "t"}, field_map={})
+
+
+def _submission(route, destination, age_days, *delivery_statuses):
+    submission = FormSubmission.objects.create(route=route, payload={"form_id": route.form_id, "data": {}})
+    # received_at is auto_now_add, so backdate it with update().
+    FormSubmission.objects.filter(pk=submission.pk).update(received_at=timezone.now() - timedelta(days=age_days))
+    for status in delivery_statuses:
+        FormDelivery.objects.create(submission=submission, destination=destination, status=status)
+        # unique_together allows one delivery per destination, so later statuses need their own destination.
+        destination = FormDestination.objects.create(route=route, dest_type="gsheet", label="Sheet", config={}, field_map={})
+    return submission
+
+
+def _purge(*args):
+    out = StringIO()
+    call_command("purge_intake_submissions", *args, stdout=out)
+    return out.getvalue()
+
+
+@pytest.mark.django_db
+class TestPurgeIntakeSubmissions:
+    def test_deletes_finished_submissions_past_retention(self, route, destination):
+        delivered = _submission(route, destination, 31, "delivered")
+        failed = _submission(route, destination, 31, "delivered", "failed")
+        no_deliveries = _submission(route, destination, 31)
+
+        _purge()
+
+        assert not FormSubmission.objects.filter(pk__in=[delivered.pk, failed.pk, no_deliveries.pk]).exists()
+        assert not FormDelivery.objects.exists()
+
+    def test_keeps_submissions_within_retention(self, route, destination):
+        recent = _submission(route, destination, 29, "delivered")
+        _purge()
+        assert FormSubmission.objects.filter(pk=recent.pk).exists()
+
+    def test_keeps_and_reports_submissions_still_in_flight(self, route, destination, mocker):
+        capture = mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_message")
+        in_flight = _submission(route, destination, 31, "delivered", "queued")
+
+        out = _purge()
+
+        assert FormSubmission.objects.filter(pk=in_flight.pk).exists()
+        assert "1 past retention still in flight" in out
+        capture.assert_called_once()
+
+    def test_uses_each_routes_own_retention(self, route, destination):
+        other_route = FormRoute.objects.create(form_id="other", name="Other", created_by="dev@example.com", retention_days=365)
+        other_destination = FormDestination.objects.create(route=other_route, dest_type="gsheet", label="S", config={}, field_map={})
+        kept = _submission(other_route, other_destination, 100, "delivered")
+        purged = _submission(route, destination, 100, "delivered")
+
+        _purge()
+
+        assert FormSubmission.objects.filter(pk=kept.pk).exists()
+        assert not FormSubmission.objects.filter(pk=purged.pk).exists()
+
+    def test_dry_run_deletes_nothing(self, route, destination, mocker):
+        capture = mocker.patch("basket.contact.management.commands.purge_intake_submissions.sentry_sdk.capture_message")
+        old = _submission(route, destination, 31, "delivered")
+        _submission(route, destination, 31, "queued")
+
+        out = _purge("--dry-run")
+
+        assert FormSubmission.objects.filter(pk=old.pk).exists()
+        assert "enterprise-contact: would delete 1, 1 past retention" in out
+        capture.assert_not_called()
+
+    def test_deletes_in_batches(self, route, destination, mocker):
+        mocker.patch("basket.contact.management.commands.purge_intake_submissions.BATCH_SIZE", 2)
+        for _ in range(5):
+            _submission(route, destination, 31)
+        assert "Deleted 5 submissions" in _purge()
+        assert not FormSubmission.objects.exists()

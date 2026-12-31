@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 
@@ -12,9 +13,19 @@ class FormRoute(models.Model):
     active = models.BooleanField(default=False)
     created_by = models.CharField(max_length=255, help_text="Email, for audit trail")
     created_at = models.DateTimeField(auto_now_add=True)
+    retention_days = models.PositiveIntegerField(
+        default=90,
+        db_default=90,
+        help_text="Days to keep stored submissions; purge_intake_submissions deletes them after this, once every delivery has finished.",
+    )
 
     def __str__(self):  # pragma: no cover
         return f"{self.name} ({self.form_id})"
+
+    def clean(self):
+        super().clean()
+        if self.retention_days is not None and not 1 <= self.retention_days <= settings.INTAKE_MAX_RETENTION_DAYS:
+            raise ValidationError({"retention_days": f"Must be between 1 and {settings.INTAKE_MAX_RETENTION_DAYS} days."})
 
 
 class FormDestination(models.Model):
